@@ -103,7 +103,9 @@ class RoomBindingPluginTest {
     fun bundledPluginsRoundTripWithTheirAuthorsAndPublishedVersions() {
         val catalog = PluginRepository.parseCatalog(File("src/main/assets/linyu_bundled_plugins.json").readBytes())
         assertEquals(setOf(InstalledPlugins.NEARBY, InstalledPlugins.CONSUMPTION_TREND,
-            InstalledPlugins.KEEP_SCREEN_ON, InstalledPlugins.BACKGROUND, InstalledPlugins.RUNTIME_LOG),
+            InstalledPlugins.KEEP_SCREEN_ON, InstalledPlugins.BACKGROUND, InstalledPlugins.RUNTIME_LOG,
+            InstalledPlugins.ROOM_BINDING, InstalledPlugins.AUTO_DEDUCT,
+            InstalledPlugins.BLE_IGNORE_OCCUPIED),
             catalog.map { it.manifest.id }.toSet())
         for ((plugin) in catalog) {
             assertEquals(plugin, PluginRepository.readInstalled(PluginRepository.serialize(plugin)))

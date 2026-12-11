@@ -100,6 +100,9 @@ class BleController(private val context: Context) {
         /** 应答里表示「成功」的字节 */
         private const val ACK_OK = 0x80
 
+        /** 0x22 关阀应答里表示「阀门本来就已关闭」的字节（实测返回 81 01） */
+        private const val ACK_ALREADY_CLOSED = 0x81
+
         const val DEFAULT_TIMEOUT_MS = 8_000L
     }
 
@@ -277,13 +280,24 @@ class BleController(private val context: Context) {
      */
     suspend fun writeRate(downData: ByteArray, timeoutMs: Long = DEFAULT_TIMEOUT_MS): Boolean {
         val p = sendAndAwait(CMD_RATE, downData, timeoutMs = timeoutMs) ?: return false
-        return p.isNotEmpty() && (p[0].toInt() and 0xFF) == ACK_OK
+        val ok = p.isNotEmpty() && (p[0].toInt() and 0xFF) == ACK_OK
+        if (!ok) AppLogger.w("BLE 0x21 写费率未获成功应答：${BleFrame.toHex(p)}")
+        return ok
     }
 
-    /** 关阀（`0x22`）。与官方 SDK 一致，传**一个零字节**而不是空载荷。 */
+    /** 关阀（`0x22`）。与官方 SDK 一致，传**一个零字节**而不是空载荷；`0x81` 表示设备已处于关阀态。 */
     suspend fun closeValve(timeoutMs: Long = DEFAULT_TIMEOUT_MS): Boolean {
         val p = sendAndAwait(CMD_CLOSE, data = byteArrayOf(0), timeoutMs = timeoutMs) ?: return false
-        return p.isNotEmpty() && (p[0].toInt() and 0xFF) == ACK_OK
+        if (p.isEmpty()) return false
+        val code = p[0].toInt() and 0xFF
+        if (code == ACK_ALREADY_CLOSED) {
+            AppLogger.i("BLE 0x22 应答 0x81：设备已处于关阀状态")
+            return true
+        }
+        if (code != ACK_OK) {
+            AppLogger.w("BLE 0x22 关阀未获成功应答：${BleFrame.toHex(p)}")
+        }
+        return code == ACK_OK
     }
 
     /**
@@ -297,7 +311,9 @@ class BleController(private val context: Context) {
     /** 把结算结果写回设备存储（`0x86`） */
     suspend fun writeBack(data: ByteArray, timeoutMs: Long = DEFAULT_TIMEOUT_MS): Boolean {
         val p = sendAndAwait(CMD_WRITE_BACK, data, timeoutMs = timeoutMs) ?: return false
-        return p.isNotEmpty() && (p[0].toInt() and 0xFF) == ACK_OK
+        val ok = p.isNotEmpty() && (p[0].toInt() and 0xFF) == ACK_OK
+        if (!ok) AppLogger.w("BLE 0x86 写回未获成功应答：${BleFrame.toHex(p)}")
+        return ok
     }
 
     /** 丢掉还没被取走的帧 */

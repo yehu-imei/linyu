@@ -94,4 +94,58 @@ class AppLoggerMaskingTest {
         assertTrue(line.contains("191****2082"))
         assertFalse(line.contains("19112342082"))
     }
+
+    @Test
+    fun `student identity and coordinates are masked without hiding deviceName or errorCode`() {
+        val line = masked(
+            """{"studentNumber":"202410101080040","studentName":"张三","name":"张三","idCardNumber":"202410101080040","coordinates":"119.64,29.06","deviceName":"热水表-320房","errorCode":306}"""
+        )
+        assertFalse(line.contains("202410101080040"))
+        assertFalse(line.contains("张三"))
+        assertFalse(line.contains("119.64,29.06"))
+        assertTrue(line.contains("热水表-320房"))
+        assertTrue(line.contains("306"))
+    }
+
+    @Test
+    fun `async file write flushes before tailLines and crash write persists synchronously`() {
+        val tempFile = java.io.File.createTempFile("linyu_logger_test_", ".txt")
+        try {
+            AppLogger.setLogFileForTest(tempFile)
+            AppLogger.clear()
+            for (idx in 1..20) {
+                AppLogger.i("异步写入第${idx}条 snCode=AABBCC$idx")
+            }
+            val exported = AppLogger.tailLines(50)
+            org.junit.Assert.assertEquals(20, exported.size)
+            assertTrue(exported.last().contains("异步写入第20条 snCode=AABBCC20"))
+
+            AppLogger.writeSyncForCrash("模拟崩溃写入", IllegalStateException("boom-check"))
+            val rawDisk = tempFile.readText()
+            assertTrue(rawDisk.contains("模拟崩溃写入"))
+            assertTrue(rawDisk.contains("boom-check"))
+        } finally {
+            AppLogger.clear()
+            AppLogger.setLogFileForTest(null)
+            tempFile.delete()
+        }
+    }
+
+    @Test
+    fun `truncateKeepTail aligns to newline without breaking utf8 multibyte characters`() {
+        val tempFile = java.io.File.createTempFile("linyu_truncate_test_", ".txt")
+        try {
+            val content = (1..60).joinToString("\n", postfix = "\n") { idx ->
+                "12-01 18:00:00.000 [I] 🚿 龙川北苑-3号楼南-3层-320 第${idx}次开关水记录正常"
+            }
+            tempFile.writeText(content, Charsets.UTF_8)
+            AppLogger.truncateKeepTail(tempFile, 512)
+            val kept = tempFile.readText(Charsets.UTF_8)
+            assertFalse(kept.contains('\uFFFD'))
+            assertTrue(kept.startsWith("12-01 18:00:00.000 [I]"))
+            assertTrue(kept.trimEnd().endsWith("第60次开关水记录正常"))
+        } finally {
+            tempFile.delete()
+        }
+    }
 }

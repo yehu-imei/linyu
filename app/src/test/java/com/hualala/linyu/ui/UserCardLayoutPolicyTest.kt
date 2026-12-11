@@ -24,7 +24,8 @@ class UserCardLayoutPolicyTest {
         assertEquals(listOf(
             UserCardType.NOTIFY,
             UserCardType.TREND,
-            UserCardType.KEEP_SCREEN_ON
+            UserCardType.KEEP_SCREEN_ON,
+            UserCardType.AUTO_DEDUCT
         ), result.features)
     }
 
@@ -61,8 +62,8 @@ class UserCardLayoutPolicyTest {
 
         assertEquals(listOf(UserCardType.USE_CODE, UserCardType.BOUND_ROOM, UserCardType.LOG), result.profile)
         assertEquals(listOf(
-            UserCardType.ABOUT, UserCardType.FEATURE_MANAGEMENT, UserCardType.BACKGROUND,
-            UserCardType.UPDATE, UserCardType.ACCOUNT, UserCardType.PLUGIN_MANAGEMENT
+            UserCardType.ABOUT, UserCardType.FEATURE_MANAGEMENT, UserCardType.PLUGIN_MANAGEMENT,
+            UserCardType.BACKGROUND, UserCardType.UPDATE, UserCardType.ACCOUNT
         ), result.settings)
         assertEquals(UserCardLayoutPolicy.featureDefaults, result.features)
     }
@@ -81,15 +82,15 @@ class UserCardLayoutPolicyTest {
             result.profile
         )
         assertEquals(
-            listOf(UserCardType.LOG, UserCardType.FEATURE_MANAGEMENT, UserCardType.BACKGROUND,
-                UserCardType.UPDATE, UserCardType.ABOUT, UserCardType.PLUGIN_MANAGEMENT),
+            listOf(UserCardType.LOG, UserCardType.FEATURE_MANAGEMENT, UserCardType.PLUGIN_MANAGEMENT,
+                UserCardType.BACKGROUND, UserCardType.UPDATE, UserCardType.ABOUT),
             result.settings
         )
         assertEquals(UserCardLayoutPolicy.featureDefaults, result.features)
     }
 
     @Test
-    fun `saved feature order extracts old action cards directly below the switch group`() {
+    fun `saved feature order extracts old action cards with plugin management before them`() {
         val result = UserCardLayoutPolicy.restorePages(
             profileSaved = "ACCOUNT,USE_CODE,BOUND_ROOM",
             settingsSaved = "ABOUT,FEATURE_MANAGEMENT,UPDATE",
@@ -97,12 +98,26 @@ class UserCardLayoutPolicyTest {
             featureSaved = "TREND,LOG,NOTIFY,BACKGROUND,KEEP_SCREEN_ON"
         )
         assertEquals(
-            listOf(UserCardType.ABOUT, UserCardType.FEATURE_MANAGEMENT, UserCardType.LOG,
-                UserCardType.BACKGROUND, UserCardType.UPDATE, UserCardType.PLUGIN_MANAGEMENT),
+            listOf(UserCardType.ABOUT, UserCardType.FEATURE_MANAGEMENT, UserCardType.PLUGIN_MANAGEMENT,
+                UserCardType.LOG, UserCardType.BACKGROUND, UserCardType.UPDATE),
             result.settings
         )
-        assertEquals(listOf(UserCardType.TREND, UserCardType.NOTIFY, UserCardType.KEEP_SCREEN_ON), result.features)
+        assertEquals(listOf(UserCardType.TREND, UserCardType.NOTIFY,
+            UserCardType.KEEP_SCREEN_ON, UserCardType.AUTO_DEDUCT), result.features)
         assertEquals(result, reload(result))
+    }
+
+    @Test
+    fun `plugin management keeps a saved settings position or a move to profile`() {
+        val result = UserCardLayoutPolicy.restorePages(
+            profileSaved = "ACCOUNT,USE_CODE,BOUND_ROOM",
+            settingsSaved = "ABOUT,FEATURE_MANAGEMENT,BACKGROUND,LOG,UPDATE,PLUGIN_MANAGEMENT",
+            legacySaved = "",
+            featureSaved = "NOTIFY,TREND,KEEP_SCREEN_ON"
+        )
+        assertEquals(UserCardType.PLUGIN_MANAGEMENT, result.settings.last())
+        val moved = UserCardLayoutPolicy.moveToProfile(UserCardType.PLUGIN_MANAGEMENT, result)
+        assertEquals(moved, reload(moved))
     }
 
     @Test

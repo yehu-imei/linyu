@@ -2,6 +2,22 @@
   "formatVersion": 1,
   "plugins": [
     {
+      "id": "room-binding",
+      "name": "绑定寝室",
+      "author": "yehu-imei",
+      "version": "1.0.0",
+      "description": "筛选当前寝室的设备",
+      "details": "从附近设备中选择寝室后，首页和桌面小组件会按该寝室筛选设备。换寝室时可以重新绑定，也可以在卡片中取消绑定。删除插件会清除绑定关系，当前订单和使用记录仍可查看。",
+      "formatVersion": 1,
+      "capabilities": [
+        "device.room-filter"
+      ],
+      "authorGithubId": 178531070,
+      "versionEpoch": 1,
+      "path": "packages/room-binding-1.0.0.zip",
+      "sha256": "a9a4062cf27ddf7e6cdf7b6e1b217cec6aede163ffbbd81e1ee75ca9aa62cf96"
+    },
+    {
       "id": "nearby-devices",
       "name": "附近设备",
       "author": "yehu-imei",
@@ -39,7 +55,7 @@
       "author": "MengQingSSSS",
       "version": "1.0.0",
       "description": "在使用页保持屏幕亮起",
-      "details": "在开关管理中开启后，淋浴在前台显示使用页时会保持屏幕亮起，方便查看时长和结束用水。离开使用页后恢复设备原有的息屏行为。",
+      "details": "在开关管理中开启后，淋浴在前台显示使用页时会保持屏幕亮起，方便查看时长和结束用水。离开使用页后恢复设备原有的息屏行为。首次安装默认关闭。",
       "formatVersion": 1,
       "capabilities": [
         "usage.keep-screen-on"
@@ -79,6 +95,46 @@
       "versionEpoch": 1,
       "path": "packages/runtime-log-1.0.0.zip",
       "sha256": "b430c0b027b62e08706bbb57e8eaa9dcbceaf1a58987f49c6bac4aae01d1728c"
+    },
+    {
+      "id": "auto-deduct",
+      "name": "自动代扣",
+      "author": "yehu-imei",
+      "version": "1.0.0",
+      "description": "开水前自动结清未支付的水费账单",
+      "details": "安装后默认对当前登录账户开启（可在开关管理中按账户独立关闭）。通过应用、桌面小组件或控制中心主动开始用水时，淋浴会先查询当前登录项目的未支付水费账单（含往日遗留账单与无订单号的蓝牙账单），自动发起代扣并在确认结清后继续开水；若代扣结果未知则保留防重保护并提示到账单页核对。",
+      "formatVersion": 2,
+      "capabilities": [
+        "bill.auto-deduct"
+      ],
+      "authorGithubId": 178531070,
+      "versionEpoch": 1,
+      "apiVersion": 2,
+      "permissions": [
+        "bill.auto-deduct"
+      ],
+      "path": "packages/auto-deduct-1.0.0.zip",
+      "sha256": "dfe1e4d62ece9114d45c8117fa22259837b3fe4503a35f8e62ec842ea80bc3b4"
+    },
+    {
+      "id": "ble-ignore-occupied",
+      "name": "抢占开阀（开发中）",
+      "author": "yehu-imei",
+      "version": "1.0.0",
+      "description": "蓝牙表被占用或状态异常时支持强制重开",
+      "details": "安装后，在已确认被占用或状态滞留的蓝牙水表详情页提供「结束并开始」入口（需二次确认）。操作时会先通过蓝牙关闭当前阀门，确认设备回到空闲状态后再向云端申请费率并开启你的计费，避免在运行态直接下单造成预扣挂单。注意：若现场确实有人正在用水，此操作会直接中断对方出水，请确认现场无人使用后再继续。卸载插件即移除该入口。",
+      "formatVersion": 2,
+      "capabilities": [
+        "device.ble-ignore-occupied"
+      ],
+      "authorGithubId": 178531070,
+      "versionEpoch": 1,
+      "apiVersion": 2,
+      "permissions": [
+        "device.ble-ignore-occupied"
+      ],
+      "path": "packages/ble-ignore-occupied-1.0.0.zip",
+      "sha256": "eac8f4ebb30db0d444d6c9e3c7044ecbfd494830cdc2f67f681208751e3f2b04"
     }
   ]
 }

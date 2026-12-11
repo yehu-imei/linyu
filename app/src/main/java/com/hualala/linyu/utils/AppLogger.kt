@@ -4,30 +4,41 @@ import android.content.Context
 import android.util.Log
 import com.hualala.linyu.data.InstalledPlugins
 import java.io.File
+import java.io.RandomAccessFile
 import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
 import java.util.Locale
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
 /**
  * 应用内日志记录器。
  *
  * 解决"没电脑/没 adb 就看不了日志"的问题：
  * - 内存环形缓冲：保留最新 [MAX_MEMORY_LOGS] 条，供界面实时查看
- * - 文件滚动：写入本地文件，超过 [MAX_FILE_SIZE] 自动截断，供导出分享
+ * - 文件滚动：后台单线程异步写入本地文件，超过 [MAX_FILE_SIZE] 自动按行边界截断，避免阻塞主线程与蓝牙回调
  * - 自动脱敏：手机号 / password / loginCode / secret 等在写入前打码
  *
- * 全局崩溃堆栈由 [installCrashHandler] 捕获后写入。
+ * 全局崩溃堆栈由 [installCrashHandler] 捕获后走同步刷盘写入，确保进程退出前不丢堆栈。
  */
 object AppLogger {
 
     private const val TAG = "LinYu"
     private const val MAX_MEMORY_LOGS = 300
-    private const val MAX_FILE_SIZE = 2 * 1024 * 1024L // 2MB
+    internal const val MAX_FILE_SIZE = 2 * 1024 * 1024L // 2MB
     private const val LOG_FILE_NAME = "linyu_log.txt"
 
     private val memoryLogs = ArrayDeque<String>()
     private val timeFmt = DateTimeFormatter.ofPattern("MM-dd HH:mm:ss.SSS", Locale.getDefault())
     private val fileLock = Any()
+
+    @Volatile private var ioThread: Thread? = null
+    private val ioExecutor = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "linyu-applog-io").apply {
+            isDaemon = true
+            ioThread = this
+        }
+    }
 
     @Volatile private var logFile: File? = null
     @Volatile private var ready = false
@@ -39,16 +50,37 @@ object AppLogger {
         i("AppLogger 初始化完成")
     }
 
+    internal fun setLogFileForTest(file: File?) {
+        flush()
+        logFile = file
+    }
+
+    internal fun flush(timeoutMs: Long = 2_000L) {
+        if (Thread.currentThread() === ioThread) return
+        runCatching {
+            ioExecutor.submit {}.get(timeoutMs, TimeUnit.MILLISECONDS)
+        }
+    }
+
     fun d(msg: String) = write("D", msg)
     fun i(msg: String) = write("I", msg)
     fun w(msg: String) = write("W", msg)
 
+    private fun formatThrowable(tr: Throwable): String =
+        runCatching { Log.getStackTraceString(tr) }.getOrNull()?.takeIf { it.isNotEmpty() }
+            ?: tr.stackTraceToString()
+
     fun e(msg: String, tr: Throwable? = null) {
-        val full = if (tr != null) "$msg\n${Log.getStackTraceString(tr)}" else msg
+        val full = if (tr != null) "$msg\n${formatThrowable(tr)}" else msg
         write("E", full)
     }
 
-    private fun write(level: String, msg: String) {
+    internal fun writeSyncForCrash(msg: String, tr: Throwable? = null) {
+        val full = if (tr != null) "$msg\n${formatThrowable(tr)}" else msg
+        write("E", full, syncDisk = true)
+    }
+
+    private fun write(level: String, msg: String, syncDisk: Boolean = false) {
         if (!InstalledPlugins.canRecordRuntimeLogs()) return
         val line = "${LocalDateTime.now().format(timeFmt)} [$level] ${mask(msg)}"
         synchronized(memoryLogs) {
@@ -57,20 +89,40 @@ object AppLogger {
         }
         // 同步打到 logcat（方便有 adb 时看）
         runCatching { Log.println(Log.INFO, TAG, line) }
-        appendToFile(line)
+        if (logFile == null) return
+        if (syncDisk) {
+            flush(500L)
+            appendToFile(line)
+        } else {
+            ioExecutor.execute { appendToFile(line) }
+        }
     }
 
-    private fun appendToFile(line: String) {
+    private fun appendToFile(line: String, maxFileSize: Long = MAX_FILE_SIZE) {
         val f = logFile ?: return
         synchronized(fileLock) {
             runCatching {
-                if (f.exists() && f.length() > MAX_FILE_SIZE) {
-                    // 截断和追加必须共用一把锁，否则并发写入时可能交错或覆盖刚写入的日志。
-                    val keep = f.readText().takeLast((MAX_FILE_SIZE / 2).toInt())
-                    f.writeText(keep)
+                if (f.exists() && f.length() > maxFileSize) {
+                    // 截断和追加共用一把锁，并按换行边界截取尾部字节，避免一次性分配数 MB 字符串或切断 UTF-8 多字节字符。
+                    truncateKeepTail(f, (maxFileSize / 2).toInt().coerceAtLeast(1024))
                 }
                 f.appendText(line + "\n")
             }
+        }
+    }
+
+    internal fun truncateKeepTail(f: File, keepBytes: Int) {
+        val len = f.length()
+        if (len <= keepBytes || keepBytes <= 0) return
+        val buf = ByteArray(keepBytes)
+        RandomAccessFile(f, "r").use { raf ->
+            raf.seek(len - keepBytes)
+            raf.readFully(buf)
+        }
+        val firstNewline = buf.indexOf('\n'.code.toByte())
+        val start = if (firstNewline in 0 until buf.lastIndex) firstNewline + 1 else 0
+        f.outputStream().use { out ->
+            out.write(buf, start, buf.size - start)
         }
     }
 
@@ -97,11 +149,14 @@ object AppLogger {
         //    打码掉等于自断一臂。
         //
         // `useCode`（使用码）单独列出：它是能在物理键盘上开阀的凭证，属于该保护的。
-        // `userId` / `accountId` 是账号标识，登录响应体会原样进日志，必须遮。
+        // `userId` / `accountId` / `studentName` / `name` / `studentNumber` / `idCardNumber` / `coordinates`
+        // 等个人身份与位置字段一律打码；`name` 与 `code` 前加 `(?<![A-Za-z])`，避免误伤 `deviceName` / `snCode` / `errorCode`。
         r = r.replace(
             Regex(
-                "(?i)(password|loginCode|secret|telPhone|telephone|smsCode|useCode|userId|accountId" +
-                    "|(?<![A-Za-z])code)[\"']?\\s*[:=]\\s*[\"']?([^\"'&\\s,}]+)"
+                "(?i)(password|oldPassword|loginCode|secret|telPhone|telephone|newTelephone|smsCode|useCode" +
+                    "|userId|accountId|signature|token|authorization|studentName|realName|studentNumber" +
+                    "|idCardNumber|cardNumber|coordinates|(?<![A-Za-z])name|(?<![A-Za-z])code)" +
+                    "[\"']?\\s*[:=]\\s*[\"']?([^\"'&\\s,}]+)"
             )
         ) { m -> "${m.groupValues[1]}=***" }
         return r
@@ -122,6 +177,7 @@ object AppLogger {
      * 所以这个数字要显示在界面上，把差异摆明。
      */
     fun fileLineCount(): Int {
+        flush()
         val f = logFile ?: return 0
         return synchronized(fileLock) {
             runCatching { f.readLines().size }.getOrDefault(0)
@@ -137,19 +193,26 @@ object AppLogger {
      *
      * 读不出来时返回空列表（调用方回退到 [getLogs]）。
      */
+    private val legacyNoiseLine = Regex("^\\s*(req|resp):|^\\s*at\\s+[A-Za-z0-9_.$]+\\(r8-map-id-|^java\\.(io\\.IOException: Canceled|net\\.SocketException: Socket closed)")
+
     fun tailLines(maxLines: Int): List<String> {
-        val f = logFile ?: return emptyList()
         if (maxLines <= 0) return emptyList()
+        flush()
+        val f = logFile ?: return emptyList()
         return synchronized(fileLock) {
             runCatching {
-                val all = f.readLines()
-                if (all.size <= maxLines) all else all.takeLast(maxLines)
+                // 导出时顺手清洗旧日志文件里历史遗留的原始 req/resp 续行、R8 混淆取消堆栈并二次脱敏（对齐 iOS LogRedactor.exportLines）
+                val cleaned = f.readLines()
+                    .filterNot { legacyNoiseLine.containsMatchIn(it) }
+                    .map(::mask)
+                if (cleaned.size <= maxLines) cleaned else cleaned.takeLast(maxLines)
             }.getOrDefault(emptyList())
         }
     }
 
     /** 清空内存与文件日志 */
     fun clear() {
+        flush()
         synchronized(memoryLogs) { memoryLogs.clear() }
         synchronized(fileLock) {
             runCatching { logFile?.delete() }
@@ -157,14 +220,14 @@ object AppLogger {
     }
 
     /**
-     * 安装全局未捕获异常处理器：崩溃时先把堆栈写进日志，再交给系统默认处理。
+     * 安装全局未捕获异常处理器：崩溃时先把堆栈同步刷入日志，再交给系统默认处理。
      * 这样用户下次打开 App 就能在日志里看到崩溃原因。
      */
     fun installCrashHandler(context: Context) {
         val previous = Thread.getDefaultUncaughtExceptionHandler()
         Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
             runCatching {
-                e("未捕获异常 @ ${thread.name}", throwable)
+                writeSyncForCrash("未捕获异常 @ ${thread.name}", throwable)
             }
             previous?.uncaughtException(thread, throwable)
         }

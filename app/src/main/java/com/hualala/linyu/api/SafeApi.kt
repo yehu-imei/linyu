@@ -342,21 +342,50 @@ suspend fun QzxyService.bluetoothRateOrderSafe(
     BleDownRateData::class.java
 )
 
+internal fun parseBleUploadResponse(json: String): BaseResponse<BleUploadData> {
+    val obj = JsonParser().parse(json).asJsonObject
+    val success = obj.get("success")?.asBoolean ?: false
+    val errorCode = obj.get("errorCode")?.asInt ?: 0
+    val errorMessage = obj.get("errorMessage")?.let { if (it.isJsonNull) null else it.asString }
+    val msg = obj.get("msg")?.let { if (it.isJsonNull) null else it.asString }
+    val dataElement = obj.get("data")
+    val data = if (dataElement != null && dataElement.isJsonObject) {
+        val d = dataElement.asJsonObject
+        fun str(vararg keys: String): String? = keys.firstNotNullOfOrNull { k ->
+            d.get(k)?.takeIf { !it.isJsonNull && it.isJsonPrimitive }?.asString
+        }
+        // 部分学校蓝牙接口金额字段返回浮点数或浮点字符串（如 "0.0" / 0.0），
+        // 直接交给 Gson Int? 会抛 JsonSyntaxException 中断补结算；仅明确整数或 0.0 才转 Int，非零小数留空交账单对账。
+        fun milliInt(vararg keys: String): Int? = keys.firstNotNullOfOrNull { k ->
+            val raw = d.get(k)?.takeIf { !it.isJsonNull && it.isJsonPrimitive }?.asString?.trim()
+                ?: return@firstNotNullOfOrNull null
+            raw.toIntOrNull() ?: raw.toDoubleOrNull()?.takeIf { it == 0.0 }?.let { 0 }
+        }
+        BleUploadData(
+            clData = str("clData"),
+            upMoney = milliInt("upMoney", "consumeMoney"),
+            upLeadMoney = milliInt("upLeadMoney", "preDeductMoneyAfter"),
+            perMoney = milliInt("perMoney", "preDeductMoney"),
+            fishTime = str("fishTime", "consumeTime")
+        )
+    } else null
+    return BaseResponse(success, data, errorCode, errorMessage, msg)
+}
+
 suspend fun QzxyService.bluetoothUploadDataSafe(
     protocolType: String,
     randomNumber: String,
     xfData: String,
     signature: String,
     auth: Map<String, String>
-): BaseResponse<BleUploadData> = parse(
+): BaseResponse<BleUploadData> = parseBleUploadResponse(
     bluetoothUploadData(
         protocolType = protocolType,
         randomNumber = randomNumber,
         xfData = xfData,
         signature = signature,
         auth = auth
-    ).awaitString(),
-    BleUploadData::class.java
+    ).awaitString()
 )
 
 suspend fun QzxyService.bluetoothFailOrderSafe(

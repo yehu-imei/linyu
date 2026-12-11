@@ -1,6 +1,12 @@
 package com.hualala.linyu.ui
 
+import com.hualala.linyu.data.PluginListing
 import com.hualala.linyu.data.PluginManifest
+
+internal fun sortCatalogUninstalledFirst(
+    catalog: List<PluginListing>,
+    installedIds: Set<String>
+): List<PluginListing> = catalog.sortedBy { if (it.manifest.id in installedIds) 1 else 0 }
 
 internal fun restorePluginOrder(
     installed: List<PluginManifest>,

@@ -59,10 +59,20 @@ fun CustomBackgroundScreen(onDismiss: () -> Unit) {
         mutableStateOf(PrefsHelper.backgroundScope.ifEmpty { BackgroundManager.SCOPE_HOME })
     }
     LaunchedEffect(bgScope) { PrefsHelper.backgroundScope = bgScope }
+    DisposableEffect(bgScope) {
+        onDispose { BackgroundState.commit(bgScope) }
+    }
     val cfg = BackgroundState.config(bgScope)
 
     var preview by remember(bgScope, BackgroundState.imageVersion) {
-        mutableStateOf(BackgroundManager.loadBitmap(context, bgScope))
+        mutableStateOf(BackgroundManager.peekCached(bgScope))
+    }
+    LaunchedEffect(bgScope, BackgroundState.imageVersion) {
+        if (preview == null) {
+            preview = withContext(Dispatchers.IO) {
+                BackgroundManager.loadBitmap(context, bgScope)
+            }
+        }
     }
     var showResetConfirm by remember { mutableStateOf(false) }
 
@@ -72,19 +82,19 @@ fun CustomBackgroundScreen(onDismiss: () -> Unit) {
         if (uri != null) {
             scope.launch {
                 if (BackgroundManager.saveFromUri(context, uri, bgScope)) {
-                    preview = BackgroundManager.loadBitmap(context, bgScope)
+                    preview = BackgroundManager.peekCached(bgScope)
+                        ?: withContext(Dispatchers.IO) { BackgroundManager.loadBitmap(context, bgScope) }
+                    val color = withContext(Dispatchers.IO) {
+                        BackgroundManager.extractThemeColor(context, bgScope)
+                    }
                     BackgroundState.setEnabled(bgScope, true)
                     // 换图后把三个效果参数重置为默认：透明度 100% / 模糊 0 / 亮度 100%，
                     // 否则会沿用它上一张图调过的参数，新图看着"莫名其妙变暗/变糊"
                     BackgroundState.setOpacity(bgScope, BackgroundState.DEFAULT_OPACITY)
                     BackgroundState.setBlur(bgScope, BackgroundState.DEFAULT_BLUR)
                     BackgroundState.setBrightness(bgScope, BackgroundState.DEFAULT_BRIGHTNESS)
-                    BackgroundState.notifyImageChanged() // 让全局背景层重新取图
-                    // 自动提取主题色（解码 + 统计放 IO 线程，避免卡 UI）
-                    val color = withContext(Dispatchers.IO) {
-                        BackgroundManager.extractThemeColor(context, bgScope)
-                    }
                     BackgroundState.setThemeColor(bgScope, color)
+                    BackgroundState.notifyImageChanged() // 让全局背景层重新取图
                 }
             }
         }
@@ -132,20 +142,21 @@ fun CustomBackgroundScreen(onDismiss: () -> Unit) {
                     contentAlignment = Alignment.Center
                 ) {
                     if (preview != null) {
+                        val previewBrightnessMatrix = remember(cfg.brightness) {
+                            ColorMatrix().apply {
+                                val b = cfg.brightness
+                                setToScale(b, b, b, 1f)
+                            }
+                        }
                         Image(
                             bitmap = preview!!,
                             contentDescription = null,
                             modifier = Modifier.fillMaxSize()
                                 .graphicsLayer { alpha = cfg.opacity }
-                                .blur(cfg.blur.dp),
+                                .let { if (cfg.blur > 0f) it.blur(cfg.blur.dp) else it },
                             contentScale = ContentScale.Crop,
                             // 亮度：与全局背景层保持一致，预览即所得
-                            colorFilter = ColorFilter.colorMatrix(
-                                ColorMatrix().apply {
-                                    val b = cfg.brightness
-                                    setToScale(b, b, b, 1f)
-                                }
-                            )
+                            colorFilter = ColorFilter.colorMatrix(previewBrightnessMatrix)
                         )
                         Surface(
                             shape = RoundedCornerShape(14.dp),
@@ -205,21 +216,24 @@ fun CustomBackgroundScreen(onDismiss: () -> Unit) {
                         value = cfg.opacity,
                         range = 0.2f..1.0f,
                         display = { "%.0f%%".format(it * 100) },
-                        onChange = { BackgroundState.setOpacity(bgScope, it) }
+                        onChange = { BackgroundState.previewOpacity(bgScope, it) },
+                        onChangeFinished = { BackgroundState.commit(bgScope) }
                     )
                     SliderRow(
                         label = "模糊度",
                         value = cfg.blur,
                         range = 0f..20f,
                         display = { "%.0f".format(it) },
-                        onChange = { BackgroundState.setBlur(bgScope, it) }
+                        onChange = { BackgroundState.previewBlur(bgScope, it) },
+                        onChangeFinished = { BackgroundState.commit(bgScope) }
                     )
                     SliderRow(
                         label = "亮度",
                         value = cfg.brightness,
                         range = 0.4f..1.5f,
                         display = { "%.0f%%".format(it * 100) },
-                        onChange = { BackgroundState.setBrightness(bgScope, it) }
+                        onChange = { BackgroundState.previewBrightness(bgScope, it) },
+                        onChangeFinished = { BackgroundState.commit(bgScope) }
                     )
                 }
 
@@ -290,7 +304,8 @@ private fun SliderRow(
     value: Float,
     range: ClosedFloatingPointRange<Float>,
     display: (Float) -> String,
-    onChange: (Float) -> Unit
+    onChange: (Float) -> Unit,
+    onChangeFinished: () -> Unit = {}
 ) {
     Column(Modifier.fillMaxWidth().padding(vertical = 6.dp)) {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
@@ -300,6 +315,7 @@ private fun SliderRow(
         Slider(
             value = value,
             onValueChange = onChange,
+            onValueChangeFinished = onChangeFinished,
             valueRange = range,
             colors = SliderDefaults.colors(
                 thumbColor = AppColors.Accent,

@@ -254,8 +254,15 @@ object ShowerController {
                 rememberDevice(device)
                 return OpenOutcome.Resumed(step.orderNo)
             }
-            CloudOpenStep.Occupied -> return OpenOutcome.InUseByOthers("设备占用中")
-            CloudOpenStep.InvalidRestore -> return OpenOutcome.Failed("原订单已结束或已变化")
+            CloudOpenStep.Occupied -> {
+                if (restoreTarget != null) clearClosedTarget(snCode, restoreTarget)
+                return OpenOutcome.InUseByOthers("设备占用中")
+            }
+            CloudOpenStep.InvalidRestore -> {
+                if (restoreTarget != null) clearClosedTarget(snCode, restoreTarget)
+                val msg = if (existing.deviceInUse == false) "原订单已结束，请重新开启" else "原订单已变化，请核对设备"
+                return OpenOutcome.Failed(msg)
+            }
             CloudOpenStep.FailedStatus -> return OpenOutcome.Failed(existing.displayMessage ?: "设备状态查询失败，请重试", existing.errorCode)
             CloudOpenStep.RequestNew -> Unit
         }
@@ -506,7 +513,7 @@ object ShowerController {
         ActiveOrderRepository.update { orders ->
             val i = orders.indexOfFirst { it.snCode == snCode }
             if (i >= 0 && target.matches(orders[i], PrefsHelper.getStartedAt(snCode), NetworkModule.session().owner)) {
-                orders.removeAt(i)
+                rememberAutoDeductOrder(orders.removeAt(i))
                 PrefsHelper.setStartedAt(snCode, 0L)
                 PrefsHelper.clearAutoDiscon(snCode)
                 removed = true
@@ -731,8 +738,20 @@ object ShowerController {
 
     /** 清掉该设备的本地使用状态 */
     private fun clearDeviceState(snCode: String) {
-        ActiveOrderRepository.remove(snCode)
+        ActiveOrderRepository.update { orders ->
+            orders.firstOrNull { it.snCode == snCode }?.let(::rememberAutoDeductOrder)
+            orders.removeAll { it.snCode == snCode }
+        }
         PrefsHelper.setStartedAt(snCode, 0L)
         PrefsHelper.clearAutoDiscon(snCode)
+    }
+
+    private fun rememberAutoDeductOrder(order: ActiveOrder) {
+        val session = NetworkModule.session()
+        if (order.authOwner == session.owner && order.projectId == session.projectId &&
+            order.accountId == session.accountId
+        ) {
+            PrefsHelper.rememberAutoDeductOrder(session.owner, order.orderNo)
+        }
     }
 }

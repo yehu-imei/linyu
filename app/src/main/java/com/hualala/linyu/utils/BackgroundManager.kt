@@ -6,7 +6,10 @@ import android.graphics.BitmapFactory
 import android.net.Uri
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 
@@ -18,8 +21,8 @@ import java.io.File
  * - [SCOPE_SHOWER] ：使用页（洗澡中）
  *
  * 性能要点：
- * - 存图时按最大边 [MAX_DIM] 缩放，避免 4000×3000 大图占内存
- * - 读图带缓存，只在文件变化时重新解码，**不会每帧解码**
+ * - 存图时按最大边 [MAX_DIM] 缩放，避免 4000×3000 大图占内存，并一次性完成内存缓存与主题色提取
+ * - 组合期优先走 [peekCached] 零磁盘 I/O 读取，未命中时在 IO 线程解码
  */
 object BackgroundManager {
     const val SCOPE_HOME = "home"
@@ -30,14 +33,32 @@ object BackgroundManager {
     // 每套背景各自缓存
     private val cache = HashMap<String, ImageBitmap?>()
     private val cacheStamp = HashMap<String, Long>()
+    private val themeColorCache = HashMap<String, Int?>()
     private var pluginDataVersion = 0
+    private val preloadScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     fun imageFile(context: Context, scope: String): File =
         File(context.filesDir, "background_$scope.jpg")
 
     fun hasImage(context: Context, scope: String): Boolean = imageFile(context, scope).exists()
 
-    /** 从相册 Uri 复制到私有目录（自动缩放） */
+    /** 纯内存命中查询，不在主线程触发 File.exists / lastModified 磁盘系统调用 */
+    @Synchronized
+    fun peekCached(scope: String): ImageBitmap? = cache[scope]
+
+    /** 启动阶段后台预热已启用的自定义背景，不阻塞首帧 */
+    fun preloadEnabledAsync(context: Context) {
+        val appCtx = context.applicationContext
+        val homeEnabled = BackgroundState.config(SCOPE_HOME).enabled
+        val showerEnabled = BackgroundState.config(SCOPE_SHOWER).enabled
+        if (!homeEnabled && !showerEnabled) return
+        preloadScope.launch {
+            if (homeEnabled) loadBitmap(appCtx, SCOPE_HOME)
+            if (showerEnabled) loadBitmap(appCtx, SCOPE_SHOWER)
+        }
+    }
+
+    /** 从相册 Uri 复制到私有目录（自动缩放，并顺带更新内存缓存与提取主题色，避免重复解码 3 次） */
     suspend fun saveFromUri(context: Context, uri: Uri, scope: String): Boolean {
         // 相册解码在 IO 线程上，卸载后不得把正在处理的旧图写回来。
         val version = synchronized(this) { pluginDataVersion }
@@ -46,15 +67,23 @@ object BackgroundManager {
                 val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
                     ?: return@withContext false
                 val bmp = decodeScaled(bytes, MAX_DIM) ?: return@withContext false
+                val extractedColor = extractThemeColorFromBitmap(bmp)
+                var retainedInCache = false
                 try {
+                    val file = imageFile(context, scope)
                     synchronized(this@BackgroundManager) {
                         if (version != pluginDataVersion) return@withContext false
-                        imageFile(context, scope).outputStream().use { out ->
+                        file.outputStream().use { out ->
                             bmp.compress(Bitmap.CompressFormat.JPEG, 95, out)
-                        }.also { cache.remove(scope) }
+                        }
+                        cache[scope] = bmp.asImageBitmap()
+                        cacheStamp[scope] = file.lastModified()
+                        themeColorCache[scope] = extractedColor
+                        retainedInCache = true
                     }
+                    true
                 } finally {
-                    bmp.recycle()
+                    if (!retainedInCache) bmp.recycle()
                 }
             } catch (e: Exception) {
                 AppLogger.e("保存自定义背景失败($scope)", e)
@@ -69,6 +98,7 @@ object BackgroundManager {
         val f = imageFile(context, scope)
         if (!f.exists()) {
             cache[scope] = null
+            themeColorCache.remove(scope)
             return null
         }
         val stamp = f.lastModified()
@@ -93,6 +123,7 @@ object BackgroundManager {
         if (removed) {
             cache.remove(scope)
             cacheStamp.remove(scope)
+            themeColorCache.remove(scope)
         }
         return removed
     }
@@ -117,44 +148,59 @@ object BackgroundManager {
      * 失败返回 null。
      */
     fun extractThemeColor(context: Context, scope: String): Int? {
+        synchronized(this) {
+            if (themeColorCache.containsKey(scope)) return themeColorCache[scope]
+        }
         val f = imageFile(context, scope)
         if (!f.exists()) return null
         return try {
             val src = BitmapFactory.decodeFile(f.absolutePath) ?: return null
-            val small = Bitmap.createScaledBitmap(src, 48, 48, true)
-            val pixels = IntArray(48 * 48)
-            small.getPixels(pixels, 0, 48, 0, 0, 48, 48)
-            if (small !== src) small.recycle()
-            src.recycle()
-
-            // 每通道按 32 一档量化后统计
-            val counts = HashMap<Int, Int>()
-            for (p in pixels) {
-                val q = android.graphics.Color.rgb(
-                    (android.graphics.Color.red(p) / 32) * 32,
-                    (android.graphics.Color.green(p) / 32) * 32,
-                    (android.graphics.Color.blue(p) / 32) * 32
-                )
-                counts[q] = (counts[q] ?: 0) + 1
+            val color = try {
+                extractThemeColorFromBitmap(src)
+            } finally {
+                src.recycle()
             }
-
-            val hsv = FloatArray(3)
-            val best = counts.entries
-                .filter { (c, _) ->
-                    android.graphics.Color.colorToHSV(c, hsv)
-                    hsv[1] > 0.15f && hsv[2] > 0.20f && hsv[2] < 0.95f
-                }
-                .maxByOrNull { it.value }?.key ?: return null
-
-            // 调整到适合 UI 的饱和度 / 亮度
-            android.graphics.Color.colorToHSV(best, hsv)
-            hsv[1] = hsv[1].coerceIn(0.35f, 0.75f)
-            hsv[2] = hsv[2].coerceIn(0.45f, 0.85f)
-            android.graphics.Color.HSVToColor(hsv)
+            synchronized(this) { themeColorCache[scope] = color }
+            color
         } catch (e: Exception) {
             AppLogger.e("提取主题色失败", e)
             null
         }
+    }
+
+    private fun extractThemeColorFromBitmap(src: Bitmap): Int? = try {
+        val small = Bitmap.createScaledBitmap(src, 48, 48, true)
+        val pixels = IntArray(48 * 48)
+        small.getPixels(pixels, 0, 48, 0, 0, 48, 48)
+        if (small !== src) small.recycle()
+
+        // 每通道按 32 一档量化后统计
+        val counts = HashMap<Int, Int>()
+        for (p in pixels) {
+            val q = android.graphics.Color.rgb(
+                (android.graphics.Color.red(p) / 32) * 32,
+                (android.graphics.Color.green(p) / 32) * 32,
+                (android.graphics.Color.blue(p) / 32) * 32
+            )
+            counts[q] = (counts[q] ?: 0) + 1
+        }
+
+        val hsv = FloatArray(3)
+        val best = counts.entries
+            .filter { (c, _) ->
+                android.graphics.Color.colorToHSV(c, hsv)
+                hsv[1] > 0.15f && hsv[2] > 0.20f && hsv[2] < 0.95f
+            }
+            .maxByOrNull { it.value }?.key ?: return null
+
+        // 调整到适合 UI 的饱和度 / 亮度
+        android.graphics.Color.colorToHSV(best, hsv)
+        hsv[1] = hsv[1].coerceIn(0.35f, 0.75f)
+        hsv[2] = hsv[2].coerceIn(0.45f, 0.85f)
+        android.graphics.Color.HSVToColor(hsv)
+    } catch (e: Exception) {
+        AppLogger.e("提取主题色失败", e)
+        null
     }
 
     private fun decodeScaled(bytes: ByteArray, maxDim: Int): Bitmap? {

@@ -90,6 +90,8 @@ internal object PluginRepository {
         "device.room-filter",       // 按寝室筛选设备
         "wallet.balance.read",      // 读取钱包/一卡通余额
         "bill.list.read",           // 读取消费账单
+        "bill.auto-deduct",         // 开水前补扣上一笔账单
+        "device.ble-ignore-occupied", // 蓝牙表提示占用时仍尝试开阀
         "usage.keep-screen-on",     // 用水期间保持屏幕常亮
         "appearance.background",    // 修改界面背景
         "diagnostics.runtime-log",  // 读写运行日志
@@ -103,6 +105,8 @@ internal object PluginRepository {
         InstalledPlugins.NEARBY to "device.nearby",
         InstalledPlugins.CONSUMPTION_TREND to "bill.consumption-trend",
         InstalledPlugins.KEEP_SCREEN_ON to "usage.keep-screen-on",
+        InstalledPlugins.AUTO_DEDUCT to "bill.auto-deduct",
+        InstalledPlugins.BLE_IGNORE_OCCUPIED to "device.ble-ignore-occupied",
         InstalledPlugins.BACKGROUND to "appearance.background",
         InstalledPlugins.RUNTIME_LOG to "diagnostics.runtime-log"
     )
@@ -190,6 +194,27 @@ internal object PluginRepository {
         if (available.versionEpoch != installed.versionEpoch) return available.versionEpoch > installed.versionEpoch
         return next.indices.firstOrNull { next[it] != current[it] }?.let { next[it] > current[it] } ?: false
     }
+
+    /** 同版本且权限一致的远端条目，若名称、描述、详情或作者有更新，可安全同步展示信息而不降级版本。 */
+    fun canSyncMetadata(installed: PluginManifest, available: PluginManifest): Boolean {
+        if (installed.id != available.id) return false
+        if (isUpdate(installed, available) || isUpdate(available, installed)) return false
+        if (installed.permissions != available.permissions) return false
+        return installed.name != available.name ||
+            installed.description != available.description ||
+            installed.details != available.details ||
+            installed.author != available.author ||
+            installed.authorGithubId != available.authorGithubId
+    }
+
+    fun mergeMetadata(installed: PluginManifest, available: PluginManifest): PluginManifest =
+        installed.copy(
+            name = available.name,
+            author = available.author,
+            description = available.description,
+            details = available.details,
+            authorGithubId = available.authorGithubId
+        )
 
     internal fun parseCatalog(bytes: ByteArray): List<PluginListing> {
         require(bytes.size <= CONTENT_LIMIT) { "插件目录过大" }
@@ -369,6 +394,8 @@ internal object PluginRepository {
         "wallet.balance.read" -> "读取钱包/一卡通余额"
         "bill.list.read" -> "读取消费账单"
         "usage.keep-screen-on" -> "用水时保持屏幕常亮"
+        "bill.auto-deduct" -> "开水前补扣上一笔账单"
+        "device.ble-ignore-occupied" -> "在蓝牙水表被占用或状态卡住时强制结束并重新开启"
         "appearance.background" -> "修改界面背景"
         "diagnostics.runtime-log" -> "读写运行日志"
         "action.open-url" -> "打开声明过的网页"

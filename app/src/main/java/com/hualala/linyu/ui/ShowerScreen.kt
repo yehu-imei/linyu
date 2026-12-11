@@ -22,6 +22,7 @@ import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
@@ -40,10 +41,11 @@ fun ShowerScreen(
     statusText: String,
     location: String,
     remaining: String,
-    elapsedSec: Int,
+    elapsedSecProvider: () -> Int,
     isUsing: Boolean,
-    autoDisConSec: Int = 0,
+    autoDisConSecProvider: () -> Int = { 0 },
     isStopping: Boolean = false,
+    titleCenterY: Dp,
     onStopClick: () -> Unit,
     onMinimizeClick: () -> Unit = {}
 ) {
@@ -52,9 +54,6 @@ fun ShowerScreen(
     val keepScreenOn = keepScreenOnInstalled && PrefsHelper.keepScreenOnDuringUse
     KeepScreenOnDuringUse(isUsing && keepScreenOn)
     BackHandler(onBack = onMinimizeClick)
-    val minutes = elapsedSec / 60
-    val seconds = elapsedSec % 60
-    val timeText = if (minutes > 0) "${minutes}分${seconds}秒" else "${seconds}秒"
     val themeMode = LocalThemeMode.current.value
     val isDark = themeMode == ThemeMode.DARK
 
@@ -114,24 +113,8 @@ fun ShowerScreen(
 
             Spacer(Modifier.height(24.dp))
 
-            // 计时器
-            Surface(
-                modifier = Modifier
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(AppColors.Card.copy(alpha = 0.6f)),
-                shape = RoundedCornerShape(12.dp),
-                color = Color.Transparent // 背景已由 Modifier 绘制，避免 Surface 默认的不透明底色盖住
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text("⏱", fontSize = 18.sp)
-                    Spacer(Modifier.width(8.dp))
-                    Text("已用 $timeText", fontSize = 16.sp,
-                        fontWeight = FontWeight.Medium, color = AppColors.TextPrimary)
-                }
-            }
+            // 计时器（独立局部读取状态，避免每秒 +1 触发整棵 ShowerScreen 与外层 MainScreen 重组）
+            ShowerElapsedTimerBadge(elapsedSecProvider)
 
             if (keepScreenOnInstalled) {
                 Spacer(Modifier.height(8.dp))
@@ -139,30 +122,8 @@ fun ShowerScreen(
                     fontSize = 12.sp, color = AppColors.TextSecondary)
             }
 
-            // 自动关停倒计时
-            if (autoDisConSec > 0) {
-                val dMin = autoDisConSec / 60
-                val dSec = autoDisConSec % 60
-                val countdownText = if (dMin > 0) "${dMin}分${dSec}秒" else "${dSec}秒"
-                Spacer(Modifier.height(12.dp))
-                Surface(
-                    modifier = Modifier.clip(RoundedCornerShape(12.dp))
-                        .background(AppColors.Warning.copy(alpha = 0.12f)),
-                    shape = RoundedCornerShape(12.dp),
-                    color = Color.Transparent // 同上：背景由 Modifier 绘制
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 20.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text("⏳", fontSize = 18.sp)
-                        Spacer(Modifier.width(8.dp))
-                        Text("闲置约 $countdownText 后自动关闭",
-                            fontSize = 13.sp,
-                            color = AppColors.Warning)
-                    }
-                }
-            }
+            // 自动关停倒计时（独立局部读取状态）
+            AutoDisconCountdownBadge(autoDisConSecProvider)
 
             Spacer(Modifier.height(48.dp))
 
@@ -201,13 +162,67 @@ fun ShowerScreen(
         // 左上角返回：必须放在 Column 之后（上层），否则会被 full-size 的内容层拦截点击
         IconButton(
             onClick = onMinimizeClick,
-            modifier = Modifier.align(Alignment.TopStart).statusBarsPadding().padding(8.dp)
+            modifier = Modifier.align(Alignment.TopStart)
+                .padding(start = 8.dp, top = titleCenterY - 24.dp)
+                .size(48.dp)
         ) {
             Icon(
                 Icons.AutoMirrored.Filled.ArrowBack,
                 contentDescription = "返回（不结束用水）",
                 tint = AppColors.TextPrimary
             )
+        }
+    }
+}
+
+@Composable
+private fun ShowerElapsedTimerBadge(elapsedSecProvider: () -> Int) {
+    val elapsedSec = elapsedSecProvider()
+    val minutes = elapsedSec / 60
+    val seconds = elapsedSec % 60
+    val timeText = if (minutes > 0) "${minutes}分${seconds}秒" else "${seconds}秒"
+    Surface(
+        modifier = Modifier
+            .clip(RoundedCornerShape(12.dp))
+            .background(AppColors.Card.copy(alpha = 0.6f)),
+        shape = RoundedCornerShape(12.dp),
+        color = Color.Transparent // 背景已由 Modifier 绘制，避免 Surface 默认的不透明底色盖住
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 20.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text("⏱", fontSize = 18.sp)
+            Spacer(Modifier.width(8.dp))
+            Text("已用 $timeText", fontSize = 16.sp,
+                fontWeight = FontWeight.Medium, color = AppColors.TextPrimary)
+        }
+    }
+}
+
+@Composable
+private fun ColumnScope.AutoDisconCountdownBadge(autoDisConSecProvider: () -> Int) {
+    val autoDisConSec = autoDisConSecProvider()
+    if (autoDisConSec <= 0) return
+    val dMin = autoDisConSec / 60
+    val dSec = autoDisConSec % 60
+    val countdownText = if (dMin > 0) "${dMin}分${dSec}秒" else "${dSec}秒"
+    Spacer(Modifier.height(12.dp))
+    Surface(
+        modifier = Modifier.clip(RoundedCornerShape(12.dp))
+            .background(AppColors.Warning.copy(alpha = 0.12f)),
+        shape = RoundedCornerShape(12.dp),
+        color = Color.Transparent // 同上：背景由 Modifier 绘制
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 20.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text("⏳", fontSize = 18.sp)
+            Spacer(Modifier.width(8.dp))
+            Text("闲置约 $countdownText 后自动关闭",
+                fontSize = 13.sp,
+                color = AppColors.Warning)
         }
     }
 }

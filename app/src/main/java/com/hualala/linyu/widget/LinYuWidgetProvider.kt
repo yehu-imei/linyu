@@ -15,6 +15,7 @@ import com.hualala.linyu.data.OpenOutcome
 import com.hualala.linyu.data.PickResult
 import com.hualala.linyu.data.ShowerController
 import com.hualala.linyu.data.ShowerOrderTarget
+import com.hualala.linyu.service.QuickWaterTileService
 import com.hualala.linyu.service.ShowerWatchService
 import com.hualala.linyu.service.WidgetBleService
 import com.hualala.linyu.utils.AppLogger
@@ -151,25 +152,7 @@ open class LinYuWidgetProvider : AppWidgetProvider() {
      * 所以先把提示画出来，几秒后再清掉重绘。
      */
     private fun finishAction(context: Context, pending: BroadcastReceiver.PendingResult) {
-        // 这次操作已经交给前台服务了（停止用水），busy 归服务管，这里什么都不做
-        if (WidgetBridge.consumeDelegated()) {
-            pending.finish()
-            return
-        }
-        val notice = WidgetBridge.takeNotice()
-        if (notice == null) {
-            WidgetBridge.clearBusy()
-            WidgetBridge.renderAll(context)
-            pending.finish()
-            return
-        }
-        WidgetBridge.renderAll(context)
-        Handler(Looper.getMainLooper()).postDelayed({
-            // 只在提示还挂着时清它。这几秒里用户又点了别的按钮的话，
-            // busy 已经是那次操作的状态了，别去动它
-            WidgetBridge.clearNotice(notice)
-            WidgetBridge.renderAll(context)
-        }, NOTICE_DURATION_MS)
+        WidgetBridge.finishControlAction(context)
         pending.finish()
     }
 
@@ -208,186 +191,7 @@ open class LinYuWidgetProvider : AppWidgetProvider() {
             return
         }
 
-        WidgetBridge.markBusy(
-            when (action) {
-                ACTION_STOP -> WidgetRenderer.DisabledReason.STOPPING
-                ACTION_REFRESH -> WidgetRenderer.DisabledReason.REFRESHING
-                else -> WidgetRenderer.DisabledReason.STARTING
-            }
-        )
-        // 先画一次"进行中"，让用户点下去立刻有反馈。
-        // 必须是 renderAll：操作状态是全局的，桌面上每个淋浴小组件都该同时进入
-        // 「正在开启…/正在关闭…」，只重绘被点的那个会让另一个看起来没反应
-        WidgetBridge.renderAll(context)
-
-        when (action) {
-            ACTION_START -> {
-            val target = startTarget ?: return
-            val snCode = target.snCode
-            val session = NetworkModule.session()
-            val mac = PrefsHelper.lastDeviceMac
-            val name = PrefsHelper.lastDeviceName.ifEmpty { "热水器" }
-            if (target.owner != session.owner || !target.canStart() || WidgetBridge.recoveryFor(target) != null) return
-            // 蓝牙表：RemoteViews 自己开不了 BLE，转交 WidgetBleService
-            // （它走的是与 App 内完全相同的 BleShowerController 流程）
-            if (PrefsHelper.isBleDevice(snCode)) {
-                AppLogger.i("Widget 检测到蓝牙表，转交 WidgetBleService 开阀 $snCode")
-                // ⚠️ 必须 markDelegated —— 和下面「停止」同理：这次操作交给服务了，
-                // 广播收尾时**不能**清 busy。
-                //
-                // 少了这一句，`finishAction` 会把刚刚画出来的「正在开启…」立刻抹掉，
-                // 而蓝牙开阀要好 4~6 秒（连接 → 读状态帧 → 向服务端要费率 → 写费率包），
-                // 这几秒里卡片看起来毫无反应——用户以为没开成功。
-                // busy 由 [WidgetBleService] 完成后自己清（它那条 finally 是唯一出口）。
-                //
-                // 上面通用分支已经 markBusy(STARTING) + renderAll 过了，这里不必重复画。
-                WidgetBridge.markDelegated()
-                WidgetBleService.open(context, target, mac)
-                return
-            }
-            // ⚠️ `openValve` 的**第一步**就是网络请求（`queryUsing`），而它自己没有
-            // try/catch——断网时异常会一路冒到 `onReceive` 的 catch 里，
-            // 那里只落一条日志、然后 `finishAction` 把 busy 清掉重绘。
-            //
-            // 结果就是：卡片上「正在开启…」闪一下、回到原样，**一句提示都没有**。
-            // 用户完全不知道刚才那一下为什么没反应，多半会以为小组件坏了。
-            //
-            // 所以在这里接住，转成和「开阀失败」同一套反馈：卡片提示 + 横幅通知。
-            val attemptedAt = System.currentTimeMillis()
-            val outcome = try {
-                ShowerController.openValve(
-                    snCode, expectedOwner = target.owner,
-                    canStartNewOrder = { target.canStart() && WidgetBridge.recoveryFor(target) == null }
-                )
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                if (NetworkModule.session().loginCode != session.loginCode) return
-                AppLogger.w("Widget 开阀网络异常 ($snCode)：${e.message}")
-                WidgetBridge.markNotice(WidgetRenderer.DisabledReason.NETWORK)
-                Notifier.showOpenFailed(
-                    context,
-                    name,
-                    "网络异常，请检查网络后重试"
-                )
-                return
-            }
-            if (NetworkModule.session().loginCode != session.loginCode) return
-            when (outcome) {
-                // Opened / Resumed：状态已落盘，重新渲染就会变成「使用中」
-                is OpenOutcome.Opened, is OpenOutcome.Resumed -> {
-                    AppLogger.i("Widget 开阀成功 ($snCode)")
-                    // 开起来了，之前记下的「占用中」不再成立
-                    PrefsHelper.clearOccupied()
-                    // 先把「使用中」通知发出去，**再**去起服务。
-                    //
-                    // 顺序很重要：通知本来就由服务负责挂（前台服务必须有一条），
-                    // 但服务是 startForegroundService 冷启动的，要等它起来才看得到通知；
-                    // 而小组件点一下的时候 App 在后台，服务能不能起来还不一定
-                    // （Android 12+ 对后台启动前台服务有限制）。先自己发一条，
-                    // 用户点完立刻能看到反馈，服务随后起来也只是更新同一条（id 相同）。
-                    Notifier.showInUse(
-                        context,
-                        snCode,
-                        name,
-                        PrefsHelper.getStartedAt(snCode)
-                    )
-                    // 交给前台服务持续盯着：超时自动关停、被外部关闭，都要能立刻发现
-                    ShowerWatchService.start(context, snCode)
-                }
-
-                /**
-                 * 设备正被别人用着。
-                 *
-                 * ⚠️ 这里**绝不能**当成 Resumed 处理——那会把别人的订单记成自己的，
-                 * 卡片显示「使用中」并开始计时，用户点停止时还会拿别人的 orderNo 去关阀。
-                 * App 内的设备详情弹窗靠 isOwner 把按钮置灰，小组件没有界面，
-                 * 只能在这里拦住，然后用徽章 + 短暂提示告诉用户。
-                 */
-                is OpenOutcome.InUseByOthers -> {
-                    AppLogger.w("Widget 开阀被拒（他人使用中）$snCode")
-                    // 「是不是本来就标着占用中」要在写之前问——写完之后永远是 true。
-                    // 标记的有效期是 3 分钟，所以这等价于「一次连续被占期间只弹一次横幅」：
-                    // 用户边等边反复点，卡片上的徽章会一直告诉他「还被占着」，
-                    // 但不该每次都从屏幕顶上弹一条横幅出来打扰他。
-                    val alreadyOccupied = PrefsHelper.occupiedSnCode == snCode
-                    PrefsHelper.occupiedSnCode = snCode
-                    WidgetBridge.markNotice(WidgetRenderer.DisabledReason.IN_USE_BY_OTHERS)
-                    Notifier.showOccupied(
-                        context,
-                        name,
-                        alert = !alreadyOccupied
-                    )
-                }
-
-                /**
-                 * 开阀失败（服务端拒绝、余额不足、有未扣账单之类）。
-                 *
-                 * ⚠️ 以前这里**只写一行日志**，桌面上什么反应都没有——「正在开启…」
-                 * 转完圈直接弹回原样，用户根本不知道失败了。
-                 *
-                 * 现在分两处说：
-                 * - 卡片上闪 3 秒「开阀失败」（**不放服务端原话**——那句话能长到
-                 *   「账户异常，请检查账户信息」，卡片那条面板一行根本放不下）
-                 * - 完整原因交给**横幅通知**，用户从屏幕顶上能看全
-                 */
-                is OpenOutcome.Failed -> {
-                    AppLogger.w("Widget 开阀失败: ${outcome.message}")
-                    WidgetBridge.markNotice(WidgetRenderer.DisabledReason.FAILED)
-                    Notifier.showOpenFailed(
-                        context,
-                        name,
-                        outcome.message
-                    )
-                }
-                // 预算或轮询次数耗尽：显示「点击刷新」由用户手动核对。
-                OpenOutcome.Unknown -> {
-                    AppLogger.w("Widget 开阀结果未知（查询未确认）")
-                    WidgetBridge.markUnknown(target, attemptedAt)
-                }
-            }
-            }
-
-            /**
-             * 停止也交给服务做。
-             *
-             * 关阀确认要 5 秒、账单结算最多再要 7 秒，合起来超过广播 `goAsync()` 约 10 秒的预算——
-             * 在这里做完的话，最后那条带金额的通知根本发不出去。
-             * 服务没有这个时限，所以整条停止流程（关阀 → 结算 → 通知）都搬过去了。
-             */
-            ACTION_STOP -> {
-                val target = stopTarget?.takeIf { it.currentOrder() != null } ?: return
-                val snCode = target.snCode
-                AppLogger.i("Widget 请求停止 $snCode")
-                // 告诉广播收尾：别清「正在关闭…」。关阀要 5 秒，
-                // 广播是立刻返回的，清了 busy 卡片会先弹回「使用中」再变空闲，
-                // 中间闪一下很难看。busy 交给服务完成后自己清。
-                WidgetBridge.markDelegated()
-                if (PrefsHelper.isBleDevice(snCode)) {
-                    // 蓝牙表：走 BLE 关阀 + 结算（用持久化会话，不依赖 App 进程）
-                    WidgetBleService.close(context, target)
-                } else {
-                    ShowerWatchService.finishShower(context, snCode, target)
-                }
-            }
-
-            // 「状态未知」状态下用户点按钮：按一次服务端真实状态，把本地对齐
-            ACTION_REFRESH -> {
-                val target = startTarget ?: return
-                val recovery = WidgetBridge.recoveryFor(target) ?: return
-                when (val result = ShowerController.reconcile(target.snCode, target.owner, recovery.attemptedAt) {
-                    target.matchesSelection() && WidgetBridge.recoveryFor(target) === recovery
-                }) {
-                    is com.hualala.linyu.data.WidgetReconcileResult.Running -> {
-                        WidgetBridge.clearRecovery(recovery)
-                        ShowerWatchService.refreshNotification(context, result.target)
-                    }
-                    com.hualala.linyu.data.WidgetReconcileResult.Resolved -> WidgetBridge.clearRecovery(recovery)
-                    com.hualala.linyu.data.WidgetReconcileResult.Unknown,
-                    com.hualala.linyu.data.WidgetReconcileResult.Stale -> Unit
-                }
-            }
-        }
+        WidgetBridge.executeControlAction(context, action, startTarget, stopTarget)
     }
 
     /** 渲染单个 widget（不含"进行中"覆盖） */
@@ -409,7 +213,7 @@ open class LinYuWidgetProvider : AppWidgetProvider() {
         const val EXTRA_PICK_OWNER = "pickOwner"
 
         /** 「选用」失败这类提示在桌面上停留多久 */
-        private const val NOTICE_DURATION_MS = 3_000L
+        internal const val NOTICE_DURATION_MS = 3_000L
     }
 }
 
@@ -436,12 +240,13 @@ class LinYuWidget2x4 : LinYuWidgetProvider() {
  */
 object LinYuWidget {
 
-    /** App 内状态变化时调用，把桌面上的小组件全部刷新一遍 */
+    /** App 内状态变化时调用，把桌面上的小组件与控制中心磁贴全部刷新一遍 */
     fun refreshAll(context: Context) {
         WidgetBridge.ensureInit(context)
         WidgetBridge.forEachWidget(context) { id, size ->
             WidgetBridge.render(context, id, size)
         }
+        QuickWaterTileService.requestSync(context)
     }
 
     internal fun refreshDeviceFilter(context: Context) {
@@ -582,9 +387,10 @@ internal object WidgetBridge {
         AppWidgetManager.getInstance(context).updateAppWidget(id, views)
     }
 
-    /** 重绘桌面上所有「淋浴」小组件（2x2 与 2x4 一起） */
+    /** 重绘桌面上所有「淋浴」小组件（1x1 / 2x2 / 2x4）并同步控制中心磁贴 */
     fun renderAll(context: Context) {
         forEachWidget(context) { id, size -> render(context, id, size) }
+        QuickWaterTileService.requestSync(context)
     }
 
     /** 只重绘指定 id 的那个；没匹配到说明已被用户删除，顺手清掉它的过渡态 */
@@ -594,6 +400,215 @@ internal object WidgetBridge {
             if (wid == id) { render(context, id, size); matched = true }
         }
         if (!matched) clearBusy()
+    }
+
+    /**
+     * 进程级协程作用域：供控制中心磁贴触发开阀/对账时使用。
+     * 不绑定在 TileService.onDestroy 上，避免用户点完磁贴立刻收起下拉面板时中断确认轮询。
+     */
+    private val controlScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    fun launchControlAction(
+        context: Context,
+        action: String,
+        startTarget: WidgetStartTarget? = null,
+        stopTarget: ShowerOrderTarget? = null
+    ) {
+        val app = context.applicationContext
+        controlScope.launch {
+            try {
+                ensureInit(app)
+                executeControlAction(app, action, startTarget, stopTarget)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                AppLogger.e("Control action failed: $action", e)
+            } finally {
+                finishControlAction(app)
+            }
+        }
+    }
+
+    fun finishControlAction(context: Context) {
+        // 这次操作已经交给前台服务了（停止用水 / 蓝牙开阀），busy 归服务管，这里什么都不做
+        if (consumeDelegated()) return
+        val notice = takeNotice()
+        if (notice == null) {
+            clearBusy()
+            renderAll(context)
+            return
+        }
+        renderAll(context)
+        Handler(Looper.getMainLooper()).postDelayed({
+            // 只在提示还挂着时清它。这几秒里用户又点了别的按钮的话，
+            // busy 已经是那次操作的状态了，别去动它
+            clearNotice(notice)
+            renderAll(context)
+        }, LinYuWidgetProvider.NOTICE_DURATION_MS)
+    }
+
+    /**
+     * 桌面小组件与控制中心磁贴共用的开关水/刷新核心执行链。
+     */
+    suspend fun executeControlAction(
+        context: Context,
+        action: String,
+        startTarget: WidgetStartTarget?,
+        stopTarget: ShowerOrderTarget?
+    ) {
+        markBusy(
+            when (action) {
+                LinYuWidgetProvider.ACTION_STOP -> WidgetRenderer.DisabledReason.STOPPING
+                LinYuWidgetProvider.ACTION_REFRESH -> WidgetRenderer.DisabledReason.REFRESHING
+                else -> WidgetRenderer.DisabledReason.STARTING
+            }
+        )
+        // 先画一次"进行中"，让用户点下去立刻有反馈。
+        // 必须是 renderAll：操作状态是全局的，桌面上每个淋浴小组件与控制中心磁贴都该同时进入
+        // 「正在开启…/正在关闭…」，只重绘被点的那个会让另一个看起来没反应
+        renderAll(context)
+
+        when (action) {
+            LinYuWidgetProvider.ACTION_START -> {
+                val target = startTarget ?: return
+                val snCode = target.snCode
+                val session = NetworkModule.session()
+                val mac = PrefsHelper.lastDeviceMac
+                val name = PrefsHelper.lastDeviceName.ifEmpty { "热水器" }
+                if (target.owner != session.owner || !target.canStart() || recoveryFor(target) != null) return
+                // 蓝牙表：RemoteViews / 磁贴自己开不了长流程 BLE，转交 WidgetBleService
+                // （它走的是与 App 内完全相同的 BleShowerController 流程）
+                if (PrefsHelper.isBleDevice(snCode)) {
+                    AppLogger.i("Widget/Tile 检测到蓝牙表，转交 WidgetBleService 开阀 $snCode")
+                    // ⚠️ 必须 markDelegated —— 和下面「停止」同理：这次操作交给服务了，
+                    // 收尾时**不能**清 busy。busy 由 [WidgetBleService] 完成后自己清。
+                    markDelegated()
+                    WidgetBleService.open(context, target, mac)
+                    return
+                }
+                // ⚠️ `openValve` 的**第一步**就是网络请求（`queryUsing`），而它自己没有
+                // try/catch——断网时异常会一路冒到外层 catch 里，若不接住就没有失败反馈。
+                // 这里统一转成卡片/磁贴提示 + 横幅通知。
+                val attemptedAt = System.currentTimeMillis()
+                val preCheck = try {
+                    com.hualala.linyu.data.AutoDeductCoordinator.runBeforeOpen(null, snCode)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    com.hualala.linyu.data.AutoDeductCoordinator.PreOpenCheck.Proceed()
+                }
+                if (NetworkModule.session().loginCode != session.loginCode) return
+                if (preCheck is com.hualala.linyu.data.AutoDeductCoordinator.PreOpenCheck.Blocked) {
+                    AppLogger.w("Widget/Tile 开阀前自动代扣未通过 ($snCode)：${preCheck.message}")
+                    markNotice(WidgetRenderer.DisabledReason.FAILED)
+                    Notifier.showOpenFailed(context, name, preCheck.message)
+                    return
+                }
+                val remainBudgetMs = (7_500L - (System.currentTimeMillis() - attemptedAt)).coerceAtLeast(2_500L)
+                val outcome = try {
+                    ShowerController.openValve(
+                        snCode,
+                        budgetMs = remainBudgetMs,
+                        expectedOwner = target.owner,
+                        canStartNewOrder = { target.canStart() && recoveryFor(target) == null }
+                    )
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    if (NetworkModule.session().loginCode != session.loginCode) return
+                    AppLogger.w("Widget/Tile 开阀网络异常 ($snCode)：${e.message}")
+                    markNotice(WidgetRenderer.DisabledReason.NETWORK)
+                    Notifier.showOpenFailed(
+                        context,
+                        name,
+                        "网络异常，请检查网络后重试"
+                    )
+                    return
+                }
+                if (NetworkModule.session().loginCode != session.loginCode) return
+                when (outcome) {
+                    // Opened / Resumed：状态已落盘，重新渲染就会变成「使用中」
+                    is OpenOutcome.Opened, is OpenOutcome.Resumed -> {
+                        AppLogger.i("Widget/Tile 开阀成功 ($snCode)")
+                        PrefsHelper.clearOccupied()
+                        // 先把「使用中」通知发出去，**再**去起服务，确保用户立刻看到反馈
+                        Notifier.showInUse(
+                            context,
+                            snCode,
+                            name,
+                            PrefsHelper.getStartedAt(snCode)
+                        )
+                        ShowerWatchService.start(context, snCode)
+                    }
+
+                    /**
+                     * 设备正被别人用着。绝不能当成 Resumed 处理，否则会把别人的订单记成自己的。
+                     */
+                    is OpenOutcome.InUseByOthers -> {
+                        AppLogger.w("Widget/Tile 开阀被拒（他人使用中）$snCode")
+                        val alreadyOccupied = PrefsHelper.occupiedSnCode == snCode
+                        PrefsHelper.occupiedSnCode = snCode
+                        markNotice(WidgetRenderer.DisabledReason.IN_USE_BY_OTHERS)
+                        Notifier.showOccupied(
+                            context,
+                            name,
+                            alert = !alreadyOccupied
+                        )
+                    }
+
+                    /**
+                     * 开阀失败：卡片/磁贴闪 3 秒短提示，完整原因交给横幅通知。
+                     */
+                    is OpenOutcome.Failed -> {
+                        AppLogger.w("Widget/Tile 开阀失败: ${outcome.message}")
+                        markNotice(WidgetRenderer.DisabledReason.FAILED)
+                        Notifier.showOpenFailed(
+                            context,
+                            name,
+                            outcome.message
+                        )
+                    }
+
+                    // 预算或轮询次数耗尽：显示「点此刷新」由用户手动核对，避免重复下单。
+                    OpenOutcome.Unknown -> {
+                        AppLogger.w("Widget/Tile 开阀结果未知（查询未确认）")
+                        markUnknown(target, attemptedAt)
+                    }
+                }
+            }
+
+            /**
+             * 停止交给前台服务做（关阀确认 + 账单结算 + 通知），不受广播预算或下拉面板收起影响。
+             */
+            LinYuWidgetProvider.ACTION_STOP -> {
+                val target = stopTarget?.takeIf { it.currentOrder() != null } ?: return
+                val snCode = target.snCode
+                AppLogger.i("Widget/Tile 请求停止 $snCode")
+                markDelegated()
+                if (PrefsHelper.isBleDevice(snCode)) {
+                    WidgetBleService.close(context, target)
+                } else {
+                    ShowerWatchService.finishShower(context, snCode, target)
+                }
+            }
+
+            // 「状态未知」状态下用户点按钮：查一次服务端真实状态，把本地对齐
+            LinYuWidgetProvider.ACTION_REFRESH -> {
+                val target = startTarget ?: return
+                val recovery = recoveryFor(target) ?: return
+                when (val result = ShowerController.reconcile(target.snCode, target.owner, recovery.attemptedAt) {
+                    target.matchesSelection() && recoveryFor(target) === recovery
+                }) {
+                    is com.hualala.linyu.data.WidgetReconcileResult.Running -> {
+                        clearRecovery(recovery)
+                        ShowerWatchService.refreshNotification(context, result.target)
+                    }
+                    com.hualala.linyu.data.WidgetReconcileResult.Resolved -> clearRecovery(recovery)
+                    com.hualala.linyu.data.WidgetReconcileResult.Unknown,
+                    com.hualala.linyu.data.WidgetReconcileResult.Stale -> Unit
+                }
+            }
+        }
     }
 }
 

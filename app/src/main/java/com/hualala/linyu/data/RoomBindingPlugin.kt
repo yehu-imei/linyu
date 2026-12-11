@@ -6,8 +6,16 @@ import com.hualala.linyu.utils.PrefsHelper
 internal object RoomBindingPlugin {
     @get:Synchronized
     val installed: PluginManifest?
-        get() = PrefsHelper.roomBindingManifest?.let(PluginRepository::readInstalled)
-            ?.takeIf { it.id == InstalledPlugins.ROOM_BINDING }
+        get() {
+            val stored = PrefsHelper.roomBindingManifest
+            if (stored == null) {
+                val bundled = PluginRepository.bundledCatalog.firstOrNull { it.manifest.id == InstalledPlugins.ROOM_BINDING }
+                return bundled?.manifest ?: PrefsHelper.boundRoom.takeIf { it.isNotBlank() }
+                    ?.let { PluginRepository.legacyRoomBinding() }
+            }
+            return stored.takeIf { it.isNotEmpty() }?.let(PluginRepository::readInstalled)
+                ?.takeIf { it.id == InstalledPlugins.ROOM_BINDING }
+        }
 
     val isInstalled: Boolean
         get() = installed != null
@@ -34,15 +42,19 @@ internal object RoomBindingPlugin {
     }
 
     @Synchronized
-    fun uninstall(): Boolean {
-        PrefsHelper.updateRoomBindingManifest(null)
+    fun syncMetadata(available: PluginManifest): Boolean {
+        val current = installed ?: return false
+        if (!PluginRepository.canSyncMetadata(current, available)) return false
+        val merged = PluginRepository.mergeMetadata(current, available)
+        val serialized = PluginRepository.serialize(merged)
+        if (PluginRepository.readInstalled(serialized) != merged) return false
+        PrefsHelper.updateRoomBindingManifest(serialized)
         return true
     }
 
     @Synchronized
-    fun migrateLegacyBinding() {
-        if (PrefsHelper.boundRoom.isNotBlank() && PrefsHelper.roomBindingManifest == null) {
-            PrefsHelper.updateRoomBindingManifest(PluginRepository.serialize(PluginRepository.legacyRoomBinding()))
-        }
+    fun uninstall(): Boolean {
+        PrefsHelper.updateRoomBindingManifest("")
+        return true
     }
 }

@@ -109,6 +109,7 @@ enum class UserCardType(val title: String) {
     ABOUT("关于项目"),
     LOG("运行日志"),
     KEEP_SCREEN_ON("屏幕常亮"),
+    AUTO_DEDUCT("自动代扣"),
     FEATURE_MANAGEMENT("开关管理"),
     /** 插件管理入口。以前是固定渲染的，不参与排序/隐藏；现在和其他卡片一样可编辑。 */
     PLUGIN_MANAGEMENT("插件管理")
@@ -515,6 +516,7 @@ private fun UserCardContent(
         UserCardType.NOTIFY -> NotifyCard()
         UserCardType.TREND -> TrendToggleCard()
         UserCardType.KEEP_SCREEN_ON -> KeepScreenOnCard()
+        UserCardType.AUTO_DEDUCT -> AutoDeductCard()
         UserCardType.BACKGROUND -> BackgroundCard(onShowBackground)
         UserCardType.LOG -> LogCard(onShowLog)
         UserCardType.ABOUT -> AboutCard()
@@ -542,6 +544,7 @@ private fun UserCardType.isAvailable(installedPlugins: Set<String>): Boolean {
         UserCardType.BOUND_ROOM -> InstalledPlugins.ROOM_BINDING
         UserCardType.TREND -> InstalledPlugins.CONSUMPTION_TREND
         UserCardType.KEEP_SCREEN_ON -> InstalledPlugins.KEEP_SCREEN_ON
+        UserCardType.AUTO_DEDUCT -> InstalledPlugins.AUTO_DEDUCT
         UserCardType.BACKGROUND -> InstalledPlugins.BACKGROUND
         UserCardType.LOG -> InstalledPlugins.RUNTIME_LOG
         else -> return true
@@ -706,7 +709,7 @@ private fun AccountCard(
                 }
             }
             viewModel?.accountInfoError?.let { message ->
-                TextButton(onClick = { viewModel.loadAccountInfo() }) {
+                TextButton(onClick = { viewModel.loadAccountInfo(force = true) }) {
                     Text(message, fontSize = 12.sp, color = AppColors.Accent)
                 }
             }

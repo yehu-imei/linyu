@@ -157,6 +157,27 @@ class MainViewModel : ViewModel() {
         private set
 
     /**
+     * 蓝牙连接实测发现设备处于占用态（`state != 0`）且已安装「忽略蓝牙占用」插件时，
+     * 直接弹出二次确认框询问是否「结束并开始」，不必退回首页重新点详情（且避免被云端空状态冲掉）。
+     */
+    var forceReplaceDevice by mutableStateOf<DeviceInfo?>(null)
+        private set
+
+    /** 蓝牙直连确认处于非空闲占用态的 snCode 集合，防止被云端 `tcpDevice/using/query` 的空响应抹掉。 */
+    private val bleOccupiedSn = mutableSetOf<String>()
+
+    fun confirmForceReplace(phone: String) {
+        val device = forceReplaceDevice ?: return
+        forceReplaceDevice = null
+        selectedDevice = device
+        startShower(phone, forceReplace = true)
+    }
+
+    fun dismissForceReplace() {
+        forceReplaceDevice = null
+    }
+
+    /**
      * 用户在确认框里选了「用蓝牙重试」。
      *
      * 先记下这台设备（`markBleDevice`），再走蓝牙流程——
@@ -173,6 +194,8 @@ class MainViewModel : ViewModel() {
                 showerError = null
                 showerSnCode = device.snCode
                 startBleShower(device, phone, device.snCode)
+            } catch (e: CancellationException) {
+                throw e
             } catch (t: Throwable) {
                 AppLogger.e("蓝牙重试异常", t)
                 showerError = ShowerError("蓝牙开启失败，请重试", ShowerErrorKind.NETWORK)
@@ -372,6 +395,70 @@ class MainViewModel : ViewModel() {
      */
     var campusBalance by mutableStateOf(PrefsHelper.campusBalance.toDoubleOrNull())
     private var campusBalanceLoadJob: Job? = null
+    private var walletLoadJob: Job? = null
+    private var unpaidLoadJob: Job? = null
+    private var useCodeLoadJob: Job? = null
+    private var schoolNameLoadJob: Job? = null
+    private var freshnessOwner: String = ""
+    private var lastBillsLoadedAtMs: Long = 0L
+    private var lastCampusBalanceLoadedAtMs: Long = 0L
+    private var lastWalletLoadedAtMs: Long = 0L
+    private var lastUnpaidLoadedAtMs: Long = 0L
+    private var schoolNameLoadedInSession: Boolean = false
+    private var accountInfoFetchedInSession: Boolean = false
+    private var useCodeFetchedOkInSession: Boolean = false
+    private var hasCompletedScanInSession: Boolean = false
+    private var appBackgroundedAtMs: Long = 0L
+
+    private fun ensureFreshnessOwner(owner: String): Boolean {
+        if (owner.isBlank()) return false
+        if (freshnessOwner != owner) {
+            resetSessionFreshness()
+            freshnessOwner = owner
+        }
+        return true
+    }
+
+    private fun resetSessionFreshness() {
+        freshnessOwner = ""
+        lastBillsLoadedAtMs = 0L
+        lastCampusBalanceLoadedAtMs = 0L
+        lastWalletLoadedAtMs = 0L
+        lastUnpaidLoadedAtMs = 0L
+        schoolNameLoadedInSession = false
+        accountInfoFetchedInSession = false
+        useCodeFetchedOkInSession = false
+        hasCompletedScanInSession = false
+        appBackgroundedAtMs = 0L
+        walletLoadJob = null
+        unpaidLoadJob = null
+        useCodeLoadJob = null
+        schoolNameLoadJob = null
+    }
+
+    private fun invalidateFinancialFreshness() {
+        lastBillsLoadedAtMs = 0L
+        lastCampusBalanceLoadedAtMs = 0L
+        lastWalletLoadedAtMs = 0L
+        lastUnpaidLoadedAtMs = 0L
+    }
+
+    fun onAppBackgrounded() {
+        appBackgroundedAtMs = System.currentTimeMillis()
+    }
+
+    fun onAppForegrounded() {
+        val awayFrom = appBackgroundedAtMs
+        if (awayFrom <= 0L) return
+        appBackgroundedAtMs = 0L
+        invalidateFinancialFreshness()
+        if (!PrefsHelper.isLoggedIn || isStartingShower || isStopping) return
+        if (com.hualala.linyu.data.RefreshThrottlePolicy.shouldRefreshOnForeground(awayFrom, System.currentTimeMillis())) {
+            refreshWallet(force = true)
+            loadCampusBalance(force = true)
+            loadUnpaidBills(force = true)
+        }
+    }
 
     /**
      * 趣智校园钱包余额（`/account/wallet`）。
@@ -431,8 +518,20 @@ class MainViewModel : ViewModel() {
         mqttManager?.disconnect(); scanner?.stopScan()
     }
 
+    fun startInitialScanIfNeeded(canScan: Boolean) {
+        ensureFreshnessOwner(NetworkModule.session().owner)
+        if (com.hualala.linyu.data.RefreshThrottlePolicy.shouldAutoStartScan(
+                canScan = canScan,
+                isScanning = isScanning,
+                hasCompletedScanInSession = hasCompletedScanInSession
+            )
+        ) {
+            startScan()
+        }
+    }
+
     fun startScan() {
-        nearbyDevices.clear(); ownerBySn.clear()
+        nearbyDevices.clear(); ownerBySn.clear(); bleOccupiedSn.clear()
         // 新一轮扫描 = 允许对每台设备再查一次（见 addDevice）
         queriedThisScan.clear()
         isScanning = true; scanStartTime = System.currentTimeMillis(); scanner?.startScan()
@@ -449,6 +548,7 @@ class MainViewModel : ViewModel() {
         if (e < 600) sessionScope().launch { delay(600 - e); isScanning = false }
         else isScanning = false
         if (!ok) return
+        hasCompletedScanInSession = true
 
         // ⚠️ 扫描**结束后**才按信号强度排一次序。
         //
@@ -574,6 +674,7 @@ class MainViewModel : ViewModel() {
             when (q.deviceInUse) {
                 true -> {
                     val orderNo = q.ownedOrderNo(snCode)
+                    if (orderNo != null) bleOccupiedSn.remove(snCode)
                     ownerBySn[snCode] = orderNo != null
                     if (orderNo != null) {
                         val info = discovered ?: selectedDevice?.takeIf { it.snCode == snCode }
@@ -589,8 +690,13 @@ class MainViewModel : ViewModel() {
                     }
                 }
                 false -> {
-                    ownerBySn.remove(snCode)
-                    clearOccupiedIfStale(snCode)
+                    // ⚠️ 蓝牙水表不走 tcpDevice 通道，`queryUsing` 永远返回 success=true, data=null（deviceInUse=false）。
+                    // 若刚刚已通过蓝牙 0x23 实测确认该表被占用，绝不能被云端空结果把 ownerBySn 抹掉，
+                    // 否则用户再次点开设备详情时「结束并开始」按钮会在 100ms 内消失。
+                    if (snCode !in bleOccupiedSn) {
+                        ownerBySn.remove(snCode)
+                        clearOccupiedIfStale(snCode)
+                    }
                 }
                 null -> checkKick(q.displayMessage)
             }
@@ -772,7 +878,7 @@ class MainViewModel : ViewModel() {
     }
 
     // ════════════════════════════════════════════
-    fun startShower(phone: String, restoreTarget: ShowerOrderTarget? = null) {
+    fun startShower(phone: String, restoreTarget: ShowerOrderTarget? = null, forceReplace: Boolean = false) {
         if (isShowering || isStartingShower || isStopping) return
         val device = selectedDevice ?: return
         val snCode = device.snCode
@@ -787,12 +893,17 @@ class MainViewModel : ViewModel() {
             try {
                 showerError = null
                 showerSnCode = snCode
+                if (restoreTarget == null && !autoDeductBeforeOpening(device, snCode)) return@launch
 
                 // ① 用户之前确认过这台需要蓝牙（或服务端明确标了 isBle）→ 直接走蓝牙，
-                //    不再白试一次云端、再吃一句 306
+                //    不再白试一次云端、再吃一句 306；绝不把 4G 云端表导向蓝牙强制关阀
                 // ② 否则按普通设备走云端；万一回 306，会在下面弹框问用户要不要改用蓝牙
                 if (device.needsBluetoothControl || PrefsHelper.isBleDevice(snCode)) {
-                    startBleShower(device, phone, snCode, restoreTarget = restoreTarget)
+                    startBleShower(device, phone, snCode, restoreTarget = restoreTarget, forceReplace = forceReplace)
+                    return@launch
+                }
+                if (forceReplace) {
+                    showerError = ShowerError("仅蓝牙水表支持强制结束当前用水", ShowerErrorKind.BAD_DEVICE)
                     return@launch
                 }
 
@@ -823,11 +934,24 @@ class MainViewModel : ViewModel() {
                      * （比如扫码头、小组件深链），也不会把别人的订单当成自己的。
                      */
                     is OpenOutcome.InUseByOthers -> {
-                        showerError = ShowerError(outcome.message, ShowerErrorKind.IN_USE_BY_OTHERS)
+                        if (restoreTarget != null && !ShowerController.isRunning(snCode)) {
+                            syncActiveOrdersFromPrefs()
+                            ownerBySn[snCode] = false
+                            invalidateFinancialFreshness()
+                            refreshWidgets()
+                        }
+                        if (restoreTarget == null) showerError = ShowerError(outcome.message, ShowerErrorKind.IN_USE_BY_OTHERS)
+                        else toastMessage = com.hualala.linyu.utils.UserFeedback.message(outcome.message)
                         mqttManager?.disconnect()
                     }
 
                     is OpenOutcome.Failed -> {
+                        if (restoreTarget != null && !ShowerController.isRunning(snCode)) {
+                            syncActiveOrdersFromPrefs()
+                            ownerBySn.remove(snCode)
+                            invalidateFinancialFreshness()
+                            refreshWidgets()
+                        }
                         // 306「设备不在线」：**这台很可能就是蓝牙表**（云端到不了它）。
                         // 弹框问用户要不要改用手机蓝牙——这是唯一可靠的判别方式：
                         // 服务端不给字段、参考项目也不判断，只有用户站在设备旁才知道。
@@ -851,6 +975,8 @@ class MainViewModel : ViewModel() {
                         mqttManager?.disconnect()
                     }
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 checkKickEx(e)
                 if (!isShowering) {
@@ -875,7 +1001,13 @@ class MainViewModel : ViewModel() {
      * ⚠️ 这里**不 disconnect**——连接要留给后面的关阀用。
      * 蓝牙表的阀是手机开的，断开连接就再也关不上了。
      */
-    private suspend fun startBleShower(device: DeviceInfo, phone: String, snCode: String, restoreTarget: ShowerOrderTarget? = null) {
+    private suspend fun startBleShower(
+        device: DeviceInfo,
+        phone: String,
+        snCode: String,
+        restoreTarget: ShowerOrderTarget? = null,
+        forceReplace: Boolean = false
+    ) {
         val ctx = appContext
         if (ctx == null) {
             showerError = ShowerError("应用上下文丢失，请重试", ShowerErrorKind.UNKNOWN_RESULT)
@@ -897,8 +1029,12 @@ class MainViewModel : ViewModel() {
                 device = device,
                 loginCode = PrefsHelper.loginCode,
                 telephone = phone,
-                restoreTarget = restoreTarget
+                restoreTarget = restoreTarget,
+                forceReplace = forceReplace,
+                onProgress = { bleProgress = it }
             )
+        } catch (e: CancellationException) {
+            throw e
         } catch (t: Throwable) {
             AppLogger.e("蓝牙开阀异常", t)
             null
@@ -910,6 +1046,8 @@ class MainViewModel : ViewModel() {
 
         when (result) {
             is BleShowerController.OpenOutcome.Opened -> {
+                bleOccupiedSn.remove(snCode)
+                ownerBySn[snCode] = true
                 bleSession = result.session
                 // 会话落盘：小组件服务是另一个入口，关阀时要读它（App 退出也能关阀）
                 PrefsHelper.bleSessionJson = gson.toJson(result.session)
@@ -921,6 +1059,8 @@ class MainViewModel : ViewModel() {
             }
 
             is BleShowerController.OpenOutcome.Resumed -> {
+                bleOccupiedSn.remove(snCode)
+                ownerBySn[snCode] = true
                 // 恢复用水：设备本来就在出水，不再写费率包、不再重新开阀。
                 // 沿用当前 BLE 连接（session）进入使用页，让用户能继续计时、也能关阀。
                 bleSession = result.session
@@ -930,6 +1070,19 @@ class MainViewModel : ViewModel() {
             }
 
             is BleShowerController.OpenOutcome.Recovered -> {
+                bleOccupiedSn.remove(snCode)
+                ownerBySn.remove(snCode)
+                if (restoreTarget != null) {
+                    ShowerController.clearClosedTarget(snCode, restoreTarget)
+                    syncActiveOrdersFromPrefs()
+                    invalidateFinancialFreshness()
+                    refreshWidgets()
+                } else if (ShowerController.isRunning(snCode)) {
+                    ShowerController.markFinished(snCode)
+                    syncActiveOrdersFromPrefs()
+                    invalidateFinancialFreshness()
+                    refreshWidgets()
+                }
                 // 补结算完成：上一笔遗留账单已结清，但设备要等下次 rateOrder 才生成新
                 // randomNumber，立刻开阀会 226。用 toast 温和提示，让用户重新点开阀。
                 AppLogger.i("蓝牙补结算完成，提示重新开阀")
@@ -938,15 +1091,29 @@ class MainViewModel : ViewModel() {
             }
 
             is BleShowerController.OpenOutcome.NotBleDevice -> {
-                // 连上了但没有水控服务 ⇒ 用户当初猜错了。
+                // 连上了但没有水控服务 ⇒ 用户当初猜错了（例如对纯 4G 表点了蓝牙开启或强制换单）。
                 // **自动撤销标记**，以后不再对这台设备尝试蓝牙——
                 // 否则用户每次开阀都要白等一次连接超时。
                 PrefsHelper.unmarkBleDevice(snCode)
+                bleOccupiedSn.remove(snCode)
                 showerError = ShowerError(
-                    "这台设备不支持蓝牙控制，已切回普通方式，请重试",
+                    if (forceReplace) "这台是云端联网设备（不支持蓝牙直连），无法通过蓝牙结束他人用水"
+                    else "这台设备不支持蓝牙控制，已切回普通方式，请重试",
                     ShowerErrorKind.BAD_DEVICE
                 )
                 releaseBle()
+            }
+
+            is BleShowerController.OpenOutcome.Occupied -> {
+                PrefsHelper.markBleDevice(snCode)
+                bleOccupiedSn.add(snCode)
+                ownerBySn[snCode] = false
+                releaseBle()
+                if (InstalledPlugins.isInstalled(InstalledPlugins.BLE_IGNORE_OCCUPIED)) {
+                    forceReplaceDevice = device
+                } else {
+                    showerError = ShowerError(result.message, ShowerErrorKind.IN_USE_BY_OTHERS)
+                }
             }
 
             is BleShowerController.OpenOutcome.Failed -> {
@@ -1202,6 +1369,7 @@ class MainViewModel : ViewModel() {
         syncActiveOrdersFromPrefs()
         val target = e.target ?: return
         if (target.owner != NetworkModule.session().owner || ShowerController.isRunning(e.snCode)) return
+        invalidateFinancialFreshness()
         if (e.replacingOrderOwner == null) ownerBySn.remove(e.snCode)
         else ownerBySn[e.snCode] = e.replacingOrderOwner
         if (!isShowering || showerSnCode != e.snCode || showerPageTarget?.sameOrderAs(target) != true) return
@@ -1332,6 +1500,7 @@ class MainViewModel : ViewModel() {
                         deviceName,
                         settlementContext
                     )
+                    invalidateFinancialFreshness()
                     if (!isShowering || showerSnCode == snCode) toastMessage = when {
                         // null = 两条路都没拿到金额，是「还不知道」而不是「没花钱」
                         amount == null && closed.replacingOrderOwner != null -> "本次用水已结束，金额请稍后查看账单"
@@ -1365,6 +1534,28 @@ class MainViewModel : ViewModel() {
                 }
             }
         }
+    }
+
+    /**
+     * 首页「使用中」卡片直接结束用水。
+     *
+     * 不走 [restoreShowerScreen]：恢复流程要为云端表核对订单号，而蓝牙表在部分项目里
+     * 根本不返回订单号，用户就会被卡在「进不了用水页」也「停不了」之间。关阀只依赖
+     * MAC 与设备状态，所以这里直接复用通知栏/小组件已经在用的 [stopBleShower]。
+     */
+    fun stopDeviceFromHome(snCode: String, deviceUsesBluetooth: Boolean) {
+        if (snCode.isBlank() || isStopping) return
+        val target = ShowerOrderTarget.capture(snCode)
+        if (target == null || target.currentOrder() == null) {
+            toastMessage = "原订单已结束"
+            return
+        }
+        val ble = deviceUsesBluetooth || PrefsHelper.isBleDevice(snCode)
+        if (!usesBluetoothForStop(snCode, bleSession?.snCode, ble)) {
+            toastMessage = "请在用水页结束这次用水"
+            return
+        }
+        stopBleShower(target)
     }
 
     /** 结束该订单。重连使用独立连接，避免断开另一台设备的会话。 */
@@ -1425,6 +1616,9 @@ class MainViewModel : ViewModel() {
                         val yuan = MoneyFormat.milliToYuan(outcome.rawUpMoney)
                         if (yuan != null && yuan > 0) PrefsHelper.recordConsume(snCode, yuan)
                         finishShower(snCode, yuan, target)
+                        if (!outcome.recordCleared) {
+                            toastMessage = "账单已结清，但设备清理未确认，请靠近设备再点一次"
+                        }
                         if (bleController === ble && bleSession === session) releaseBle()
                     }
                     is BleShowerController.SettleOutcome.PartialSettlement -> {
@@ -1486,6 +1680,7 @@ class MainViewModel : ViewModel() {
             if (ShowerController.isRunning(snCode) && !ShowerController.clearClosedTarget(snCode, target)) return
         }
         syncActiveOrdersFromPrefs()
+        invalidateFinancialFreshness()
         if (replacingOrderOwner == null) ownerBySn.remove(snCode)
         else ownerBySn[snCode] = replacingOrderOwner
         refreshWidgets()
@@ -1544,13 +1739,17 @@ class MainViewModel : ViewModel() {
         kickedOut = false
         selectedDevice = null
         showDeviceDetail = false
+        bleRetryDevice = null
+        forceReplaceDevice = null
         homeLayoutOwner = ""
         homeDeviceLayout = HomeDeviceLayout()
         deviceDetailJob = null
         nearbyDevices.clear()
         activeOrders.clear()
         ownerBySn.clear()
+        bleOccupiedSn.clear()
         resetBillHistory()
+        resetSessionFreshness()
         useCodeData = null
         walletInfo = null
         // 账号信息是跟人走的，换账号必须清掉，否则会显示上一任的姓名/学号/余额
@@ -1575,6 +1774,7 @@ class MainViewModel : ViewModel() {
         // 清锁那行永远跑不到，之后所有代扣都会静默失效，只能杀进程
         unpaidBills = emptyList()
         deductingConsumeDate = null
+        com.hualala.linyu.data.AutoDeductCoordinator.release()
         unpaidSeq++
         // 内存态的「上次设备」也要跟着清。
         //
@@ -1624,9 +1824,14 @@ class MainViewModel : ViewModel() {
     }
 
     internal fun installPlugin(context: Context, manifest: PluginManifest): Boolean {
-        if (manifest.id == InstalledPlugins.BACKGROUND && !InstalledPlugins.isInstalled(manifest.id) &&
+        val wasInstalled = InstalledPlugins.isInstalled(manifest.id)
+        if (manifest.id == InstalledPlugins.BACKGROUND && !wasInstalled &&
             !BackgroundManager.clearPluginData(context)) return false
         if (!InstalledPlugins.install(manifest)) return false
+        if (manifest.id == InstalledPlugins.AUTO_DEDUCT && !wasInstalled) {
+            val owner = NetworkModule.session().takeIf { it.loginCode.isNotEmpty() }?.owner.orEmpty()
+            if (owner.isNotEmpty()) PrefsHelper.setAutoDeductEnabled(owner, true)
+        }
         refreshPluginState(context)
         return true
     }
@@ -1679,6 +1884,9 @@ class MainViewModel : ViewModel() {
                             walletBalance = it
                             PrefsHelper.walletBalance = it.toString()
                         }
+                        if (ensureFreshnessOwner(NetworkModule.session().owner)) {
+                            lastWalletLoadedAtMs = System.currentTimeMillis()
+                        }
                     } else checkKick(resp.displayMessage)
                 } catch (e: Exception) {
                     // 网络异常不算挤号，checkKickEx 只认 401/403
@@ -1704,11 +1912,13 @@ class MainViewModel : ViewModel() {
         kickedOut = true
         stopTimer()
         resetBillHistory()
+        resetSessionFreshness()
         PrefsHelper.clear(preserveActiveRecovery = true)
         appContext?.let(ShowerWatchService::stop)
         // 和 logout() 同理：账号已经失效，上一任的未支付账单和代扣锁都不能留
         unpaidBills = emptyList()
         deductingConsumeDate = null
+        com.hualala.linyu.data.AutoDeductCoordinator.release()
         unpaidSeq++
         // 掐断旧会话的所有在途请求，避免它们的失败响应回来干扰用户接下来的重新登录。
         // 放在最后：调用者本身就跑在 sessionJob 上，取消会连自己一起取消，
@@ -1750,12 +1960,18 @@ class MainViewModel : ViewModel() {
         sessionJob.cancel()
         sessionJob = SupervisorJob(viewModelScope.coroutineContext[Job])
         ownerBySn.clear()
+        bleOccupiedSn.clear()
+        forceReplaceDevice = null
+        bleRetryDevice = null
         resetBillHistory()
+        resetSessionFreshness()
         stopTimer()
         try { mqttManager?.disconnect() } catch (_: Exception) {}
         kickedOut = false
         // 换账号了，手机号跟着换（新会话的认证参数已经写进 Prefs，这里同步到界面状态）
         phone = PrefsHelper.telephone
+        useCodeData = null
+        useCodeLoaded = false
         useCodeQuota = PrefsHelper.useCodeQuota()
         useCodeLoadSeq++
         changingUseCodeStatus = false
@@ -1764,14 +1980,29 @@ class MainViewModel : ViewModel() {
         useCodeError = null
         profileLoadSeq++
         loadingAccountInfo = false
+        accountInfo = null
         accountInfoLoaded = PrefsHelper.userName.isNotBlank() || PrefsHelper.userStudentId.isNotBlank()
         accountInfoError = null
     }
 
-    fun refreshWallet() {
-        sessionScope().launch {
+    fun refreshWallet(force: Boolean = false) {
+        if (!PrefsHelper.isLoggedIn) return
+        val session = NetworkModule.session()
+        val ownerMatches = ensureFreshnessOwner(session.owner)
+        if (com.hualala.linyu.data.RefreshThrottlePolicy.shouldSkipFetch(
+                force = force,
+                inFlight = walletLoadJob?.isActive == true,
+                ownerMatches = ownerMatches,
+                lastSuccessAtMs = lastWalletLoadedAtMs,
+                nowMs = System.currentTimeMillis(),
+                ttlMs = com.hualala.linyu.data.RefreshThrottlePolicy.BALANCE_TTL_MS
+            )
+        ) return
+        if (force) walletLoadJob?.cancel()
+        walletLoadJob = sessionScope().launch {
             try {
                 val resp = NetworkModule.apiService.getWalletSafe()
+                if (NetworkModule.session() != session) return@launch
                 if (resp.success) {
                     walletInfo = resp.data
                     // 钱包余额落盘：一卡通拿不到时它就是真实余额
@@ -1784,7 +2015,12 @@ class MainViewModel : ViewModel() {
                         walletBalance = it
                         PrefsHelper.walletBalance = it.toString()
                     }
+                    if (ensureFreshnessOwner(session.owner)) {
+                        lastWalletLoadedAtMs = System.currentTimeMillis()
+                    }
                 } else checkKick(resp.displayMessage)
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 checkKickEx(e)
                 val msg = e.message ?: ""
@@ -1798,16 +2034,29 @@ class MainViewModel : ViewModel() {
         }
     }
 
-    fun loadUseCode() {
-        if (changingUseCodeStatus || claimingUseCode) return
+    fun loadUseCode(force: Boolean = false) {
+        if (!PrefsHelper.isLoggedIn || changingUseCodeStatus || claimingUseCode) return
+        val session = NetworkModule.session()
+        val ownerMatches = ensureFreshnessOwner(session.owner)
+        if (com.hualala.linyu.data.RefreshThrottlePolicy.shouldSkipSessionOnce(
+                force = force,
+                inFlight = useCodeLoadJob?.isActive == true,
+                ownerMatches = ownerMatches,
+                loadedInSession = useCodeFetchedOkInSession
+            )
+        ) return
+        if (force) useCodeLoadJob?.cancel()
         val seq = ++useCodeLoadSeq
-        sessionScope().launch {
+        useCodeLoadJob = sessionScope().launch {
             try {
                 val resp = NetworkModule.apiService.getUseCodeSafe()
-                if (seq != useCodeLoadSeq) return@launch
-                if (resp.success && resp.data != null) useCodeData = resp.data
+                if (seq != useCodeLoadSeq || NetworkModule.session() != session) return@launch
+                if (resp.success) {
+                    if (resp.data != null) useCodeData = resp.data
+                    if (ensureFreshnessOwner(session.owner)) useCodeFetchedOkInSession = true
+                }
                 // 无论成功与否都算「拉过了」——网络失败时停在「加载中」比显示
-                // 「尚未领取」更糟，用户会以为 App 卡住了，而重进页面就会重拉
+                // 「尚未领取」更糟，用户会以为 App 卡住了；失败时 useCodeFetchedOkInSession 仍为 false，重进页面可自动重试
                 useCodeLoaded = true
             } catch (e: CancellationException) { throw e }
             catch (_: Exception) { if (seq == useCodeLoadSeq) useCodeLoaded = true }
@@ -1896,7 +2145,7 @@ class MainViewModel : ViewModel() {
             if (seq != useCodeLoadSeq) return@launch
             if (ok) {
                 useCodeData = (useCodeData ?: UseCodeData()).copy(useCode = useCode, resetAvailability = 0)
-                loadUseCode()
+                loadUseCode(force = true)
             }
             onResult(ok)
         }
@@ -1908,15 +2157,25 @@ class MainViewModel : ViewModel() {
      * 登录响应里其实也带这些字段，但我们的 Gson 模型只解析了用到的几个，
      * 而且**姓名在学校没同步时会是空**——单独走这个接口补齐，拿到就写回 Prefs。
      */
-    fun loadAccountInfo() {
+    fun loadAccountInfo(force: Boolean = false) {
         if (!PrefsHelper.isLoggedIn || loadingAccountInfo) return
+        val session = NetworkModule.session()
+        val ownerMatches = ensureFreshnessOwner(session.owner)
+        if (com.hualala.linyu.data.RefreshThrottlePolicy.shouldSkipSessionOnce(
+                force = force,
+                inFlight = false,
+                ownerMatches = ownerMatches,
+                loadedInSession = accountInfoFetchedInSession,
+                hasError = accountInfoError != null
+            )
+        ) return
         loadingAccountInfo = true
         accountInfoError = null
         val seq = ++profileLoadSeq
         sessionScope().launch {
             try {
                 val response = NetworkModule.apiService.getAccountInfoSafe()
-                if (seq != profileLoadSeq) return@launch
+                if (seq != profileLoadSeq || NetworkModule.session() != session) return@launch
                 if (!response.success) {
                     accountInfoError = "信息加载失败，点击重试"
                     checkKick(response.displayMessage)
@@ -1930,10 +2189,11 @@ class MainViewModel : ViewModel() {
                 // 两个接口数据来源不同，一个没有另一个可能有。
                 if (PrefsHelper.userName.isEmpty() || PrefsHelper.userStudentId.isEmpty()) {
                     NetworkModule.apiService.getBindCardInfoSafe().data?.let {
-                        if (seq != profileLoadSeq) return@launch
+                        if (seq != profileLoadSeq || NetworkModule.session() != session) return@launch
                         applyIdentity(it.name, it.idCardNumber, null)
                     }
                 }
+                if (ensureFreshnessOwner(session.owner)) accountInfoFetchedInSession = true
             } catch (e: CancellationException) { throw e }
             catch (_: Exception) { if (seq == profileLoadSeq) accountInfoError = "信息加载失败，点击重试" }
             finally {
@@ -2019,8 +2279,10 @@ class MainViewModel : ViewModel() {
     private var unpaidSeq = 0
 
     /** 拉一次未支付列表；失败返回 null（调用方保持原样，不清空） */
-    private suspend fun fetchUnpaid(): List<UnpaidBill>? = try {
-        val resp = NetworkModule.apiService.queryUnpaidBillsSafe(NetworkModule.authFields())
+    private suspend fun fetchUnpaid(
+        session: ProjectAuthContext = NetworkModule.session()
+    ): List<UnpaidBill>? = try {
+        val resp = NetworkModule.apiService.queryUnpaidBillsSafe(session.fields())
         if (resp.success) resp.data ?: emptyList() else null
     } catch (e: CancellationException) {
         throw e
@@ -2029,13 +2291,29 @@ class MainViewModel : ViewModel() {
     }
 
     /** 拉未支付账单列表。**失败保持原样，不清空**——清空会让按钮凭空消失 */
-    fun loadUnpaidBills() {
+    fun loadUnpaidBills(force: Boolean = false) {
         if (!PrefsHelper.isLoggedIn) return
+        val session = NetworkModule.session()
+        val ownerMatches = ensureFreshnessOwner(session.owner)
+        if (com.hualala.linyu.data.RefreshThrottlePolicy.shouldSkipFetch(
+                force = force,
+                inFlight = unpaidLoadJob?.isActive == true,
+                ownerMatches = ownerMatches,
+                lastSuccessAtMs = lastUnpaidLoadedAtMs,
+                nowMs = System.currentTimeMillis(),
+                ttlMs = com.hualala.linyu.data.RefreshThrottlePolicy.UNPAID_TTL_MS
+            )
+        ) return
         val seq = ++unpaidSeq
-        sessionScope().launch {
+        unpaidLoadJob = sessionScope().launch {
             // 只接受最新一次请求的结果，见 [unpaidSeq]
-            val list = fetchUnpaid() ?: return@launch
-            if (seq == unpaidSeq) unpaidBills = list
+            val list = fetchUnpaid(session) ?: return@launch
+            if (seq == unpaidSeq && NetworkModule.session() == session) {
+                unpaidBills = list
+                if (ensureFreshnessOwner(session.owner)) {
+                    lastUnpaidLoadedAtMs = System.currentTimeMillis()
+                }
+            }
         }
     }
 
@@ -2084,9 +2362,12 @@ class MainViewModel : ViewModel() {
      * 它是 `Exception` 的子类，混进下面的 catch 里就会被当成「扣款失败」，
      * 而请求其实已经发出去了。详见 [DeductResult.Unknown]。
      */
-    private suspend fun deductOnce(consumeDate: String): DeductResult = try {
+    private suspend fun deductOnce(
+        consumeDate: String,
+        session: ProjectAuthContext = NetworkModule.session()
+    ): DeductResult = try {
         val resp = NetworkModule.apiService
-            .requestDeductSafe(consumeDate, NetworkModule.authFields())
+            .requestDeductSafe(consumeDate, session.fields())
         if (resp.success) DeductResult.Ok(consumeDate)
         else DeductResult.Failed(consumeDate, resp.displayMessage)
     } catch (e: CancellationException) {
@@ -2102,13 +2383,51 @@ class MainViewModel : ViewModel() {
      * 账单还在列表里 → 说明没扣成（服务端会拒绝重复扣）；不在了 → 说明扣成了。
      * 这是唯一能确定答案的办法，**不能靠猜**。
      */
-    private suspend fun reconcileUnpaid(): List<UnpaidBill>? {
-        val list = fetchUnpaid() ?: return null
+    private suspend fun reconcileUnpaid(session: ProjectAuthContext = NetworkModule.session()): List<UnpaidBill>? {
+        val list = fetchUnpaid(session) ?: return null
+        if (session != NetworkModule.session()) return null
         // 让更早发出的刷新全部作废——这份是**刚刚**拿到的，比它们都新。
         // 不推序号的话，一个还在路上的旧响应回来后会把这里的结论覆盖掉
         unpaidSeq++
         unpaidBills = list
         return list
+    }
+
+    private suspend fun autoDeductBeforeOpening(device: DeviceInfo, snCode: String): Boolean {
+        val session = NetworkModule.session()
+        return when (val check = com.hualala.linyu.data.AutoDeductCoordinator.runBeforeOpen(
+            device = device,
+            snCode = snCode,
+            onProgress = { bleProgress = it }
+        )) {
+            is com.hualala.linyu.data.AutoDeductCoordinator.PreOpenCheck.Proceed -> {
+                if (session == NetworkModule.session()) {
+                    check.refreshedUnpaid?.let { list ->
+                        unpaidSeq++
+                        unpaidBills = list
+                        if (ensureFreshnessOwner(session.owner)) {
+                            lastUnpaidLoadedAtMs = System.currentTimeMillis()
+                        }
+                    }
+                    if (check.notice != null) {
+                        invalidateFinancialFreshness()
+                        loadBills(force = true)
+                        toastMessage = check.notice
+                    }
+                    true
+                } else false
+            }
+            is com.hualala.linyu.data.AutoDeductCoordinator.PreOpenCheck.Blocked -> {
+                if (session == NetworkModule.session()) {
+                    check.refreshedUnpaid?.let { list ->
+                        unpaidSeq++
+                        unpaidBills = list
+                    }
+                    toastMessage = check.message
+                }
+                false
+            }
+        }
     }
 
     /**
@@ -2122,7 +2441,7 @@ class MainViewModel : ViewModel() {
      */
     fun requestDeduct(consumeDate: String, onResult: (DeductResult) -> Unit) {
         if (consumeDate.isBlank()) return
-        if (deductingConsumeDate != null) {
+        if (deductingConsumeDate != null || !com.hualala.linyu.data.AutoDeductCoordinator.tryAcquire(consumeDate)) {
             // ⑧ 不能静默返回——调用方已经关了弹窗，用户会以为在扣
             onResult(DeductResult.Failed(consumeDate, BUSY_MESSAGE))
             return
@@ -2134,11 +2453,22 @@ class MainViewModel : ViewModel() {
                 val r = deductOnce(consumeDate)
                 when (r) {
                     is DeductResult.Ok -> {
+                        val session = NetworkModule.session()
+                        PrefsHelper.clearSettledAutoDeductByDate(session.owner, consumeDate)
+                        unpaidBills.filter { it.consumeDate == consumeDate }.forEach { paid ->
+                            paid.orderNo?.takeIf { it.isNotBlank() }?.let {
+                                PrefsHelper.clearAutoDeductOrder(session.owner, it)
+                            }
+                        }
                         unpaidBills = unpaidBills.filterNot { it.consumeDate == consumeDate }
-                        loadUnpaidBills()
-                        loadBills()
+                        invalidateFinancialFreshness()
+                        loadUnpaidBills(force = true)
+                        loadBills(force = true)
                     }
-                    is DeductResult.Unknown -> reconcileUnpaid() ?: loadUnpaidBills()
+                    is DeductResult.Unknown -> {
+                        invalidateFinancialFreshness()
+                        reconcileUnpaid() ?: loadUnpaidBills(force = true)
+                    }
                     is DeductResult.Failed -> Unit
                 }
                 onResult(r)
@@ -2147,6 +2477,7 @@ class MainViewModel : ViewModel() {
                 // 请求可能已经发出去了。清掉锁就够了，界面马上就会被替换掉
             } finally {
                 deductingConsumeDate = null
+                com.hualala.linyu.data.AutoDeductCoordinator.release()
             }
         }
     }
@@ -2171,6 +2502,10 @@ class MainViewModel : ViewModel() {
             onResult(null)
             return
         }
+        if (!com.hualala.linyu.data.AutoDeductCoordinator.tryAcquire(dates.first())) {
+            onResult(null)
+            return
+        }
 
         deductingConsumeDate = dates.first()   // 同步置锁，和 requestDeduct 一致
         sessionScope().launch {
@@ -2181,9 +2516,17 @@ class MainViewModel : ViewModel() {
             try {
                 for (d in dates) {
                     deductingConsumeDate = d
+                    com.hualala.linyu.data.AutoDeductCoordinator.updateActiveDate(d)
                     when (val r = deductOnce(d)) {
                         is DeductResult.Ok -> {
                             ok++
+                            val session = NetworkModule.session()
+                            PrefsHelper.clearSettledAutoDeductByDate(session.owner, d)
+                            unpaidBills.filter { it.consumeDate == d }.forEach { paid ->
+                                paid.orderNo?.takeIf { it.isNotBlank() }?.let {
+                                    PrefsHelper.clearAutoDeductOrder(session.owner, it)
+                                }
+                            }
                             unpaidBills = unpaidBills.filterNot { it.consumeDate == d }
                         }
                         is DeductResult.Failed -> {
@@ -2194,13 +2537,15 @@ class MainViewModel : ViewModel() {
                     }
                 }
                 // 有未知的才需要重查；全部明确成功时直接刷新即可
-                if (unknown > 0) reconcileUnpaid() ?: loadUnpaidBills() else loadUnpaidBills()
-                loadBills()
+                invalidateFinancialFreshness()
+                if (unknown > 0) reconcileUnpaid() ?: loadUnpaidBills(force = true) else loadUnpaidBills(force = true)
+                loadBills(force = true)
                 onResult(DeductSummary(ok, failed, unknown, failReason))
             } catch (_: CancellationException) {
                 // 会话被取消，剩下的都没发出去。不回调——界面马上要被替换掉
             } finally {
                 deductingConsumeDate = null
+                com.hualala.linyu.data.AutoDeductCoordinator.release()
             }
         }
     }
@@ -2229,15 +2574,32 @@ class MainViewModel : ViewModel() {
      * 让用户自己填，纯属多余。**拉不到就保持原样**（默认值或用户手动填过的），
      * 不覆盖成空串。
      */
-    fun loadSchoolName() {
+    fun loadSchoolName(force: Boolean = false) {
         if (!PrefsHelper.isLoggedIn) return
-        sessionScope().launch {
+        val session = NetworkModule.session()
+        val ownerMatches = ensureFreshnessOwner(session.owner)
+        if (com.hualala.linyu.data.RefreshThrottlePolicy.shouldSkipSessionOnce(
+                force = force,
+                inFlight = schoolNameLoadJob?.isActive == true,
+                ownerMatches = ownerMatches,
+                loadedInSession = schoolNameLoadedInSession
+            )
+        ) return
+        if (force) schoolNameLoadJob?.cancel()
+        schoolNameLoadJob = sessionScope().launch {
             try {
-                val n = NetworkModule.apiService.getProjectInfoSafe().data?.projectName
-                if (!n.isNullOrBlank() && n != PrefsHelper.schoolName) {
-                    PrefsHelper.schoolName = n
-                    schoolName = n
+                val resp = NetworkModule.apiService.getProjectInfoSafe()
+                if (NetworkModule.session() != session) return@launch
+                if (resp.success) {
+                    val n = resp.data?.projectName
+                    if (!n.isNullOrBlank() && n != PrefsHelper.schoolName) {
+                        PrefsHelper.schoolName = n
+                        schoolName = n
+                    }
+                    if (ensureFreshnessOwner(session.owner)) schoolNameLoadedInSession = true
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (_: Exception) {}
         }
     }
@@ -2247,22 +2609,37 @@ class MainViewModel : ViewModel() {
      *
      * 服务端明确不能提供余额时清除上次结果，临时请求失败时保留。
      */
-    fun loadCampusBalance() {
+    fun loadCampusBalance(force: Boolean = false) {
         if (!PrefsHelper.isLoggedIn) return
         val session = NetworkModule.session()
-        campusBalanceLoadJob?.cancel()
+        val ownerMatches = ensureFreshnessOwner(session.owner)
+        if (com.hualala.linyu.data.RefreshThrottlePolicy.shouldSkipFetch(
+                force = force,
+                inFlight = campusBalanceLoadJob?.isActive == true,
+                ownerMatches = ownerMatches,
+                lastSuccessAtMs = lastCampusBalanceLoadedAtMs,
+                nowMs = System.currentTimeMillis(),
+                ttlMs = com.hualala.linyu.data.RefreshThrottlePolicy.BALANCE_TTL_MS
+            )
+        ) return
+        if (force) campusBalanceLoadJob?.cancel()
         campusBalanceLoadJob = sessionScope().launch {
             try {
                 val response = NetworkModule.apiService.getCampusUserInfoSafe()
                 ProjectAuthRepository.requireCurrent(session)
-                val amount = when (val update = BalanceEstimator.campusBalanceUpdate(response)) {
-                    CampusBalanceUpdate.Keep -> return@launch
+                val update = BalanceEstimator.campusBalanceUpdate(response)
+                if (update is CampusBalanceUpdate.Keep) return@launch
+                val amount = when (update) {
                     CampusBalanceUpdate.Clear -> null
                     is CampusBalanceUpdate.Set -> update.amount
+                    CampusBalanceUpdate.Keep -> return@launch
                 }
                 PrefsHelper.campusBalance = amount?.toString().orEmpty()
                 PrefsHelper.campusBalanceTime = if (amount == null) 0L else System.currentTimeMillis()
                 campusBalance = amount
+                if (ensureFreshnessOwner(session.owner)) {
+                    lastCampusBalanceLoadedAtMs = System.currentTimeMillis()
+                }
                 refreshWidgets()
                 // 这个接口顺带也给姓名和学号。它是从**校园卡**那边查的，
                 // 和 /account/info 的数据来源不同——学校没同步学籍时前者为 null、
@@ -2282,13 +2659,13 @@ class MainViewModel : ViewModel() {
      * 见 MainScreen 的 scanWithPermission()。
      */
     fun pullRefresh() {
-        refreshWallet()
-        loadBills()
+        refreshWallet(force = true)
+        loadBills(force = true)
         // 一卡通余额是外部账户的钱，会随时变（食堂刷卡、充值都会动），
         // 下拉刷新时一起拉一次
-        loadCampusBalance()
+        loadCampusBalance(force = true)
         // 残留账单同理——在别处（比如官方 App）补扣掉了，这边也得跟着消失
-        loadUnpaidBills()
+        loadUnpaidBills(force = true)
     }
 
     // ── 设备发现 ──
@@ -2328,6 +2705,7 @@ class MainViewModel : ViewModel() {
         billLoadSequence++
         billLoadJob?.cancel()
         billLoadJob = null
+        lastBillsLoadedAtMs = 0L
         billList = emptyList()
         billHistory = emptyList()
         balanceBills = emptyList()
@@ -2373,9 +2751,19 @@ class MainViewModel : ViewModel() {
         return BillMonthResult(source, bills, fresh != null)
     }
 
-    fun loadBills() {
+    fun loadBills(force: Boolean = false) {
         val session = NetworkModule.session()
         if (session.loginCode.isBlank()) return
+        val ownerMatches = ensureFreshnessOwner(session.owner)
+        if (!billRefreshFailed && com.hualala.linyu.data.RefreshThrottlePolicy.shouldSkipFetch(
+                force = force,
+                inFlight = billLoadJob?.isActive == true,
+                ownerMatches = ownerMatches,
+                lastSuccessAtMs = lastBillsLoadedAtMs,
+                nowMs = System.currentTimeMillis(),
+                ttlMs = com.hualala.linyu.data.RefreshThrottlePolicy.BILLS_TTL_MS
+            )
+        ) return
         val sequence = ++billLoadSequence
         billLoadJob?.cancel()
         billLoadJob = sessionScope().launch {
@@ -2410,6 +2798,9 @@ class MainViewModel : ViewModel() {
                     defaultMonths.any { it.refreshed || it.bills.isNotEmpty() }
                 )
                 billRefreshFailed = results.any { !it.refreshed }
+                if (!billRefreshFailed && ensureFreshnessOwner(session.owner)) {
+                    lastBillsLoadedAtMs = System.currentTimeMillis()
+                }
                 cacheBillsForWidget()
                 refreshWidgets()
 

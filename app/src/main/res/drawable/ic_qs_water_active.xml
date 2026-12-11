@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  控制中心（快捷设置）磁贴激活态图标（用水中）：实心水滴 + 双层动感水波纹。
+-->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <!-- 实心水滴主体 + 反光镂空 -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:fillType="evenOdd"
+        android:pathData="M12,1.8 C12,1.8 7.1,7.3 7.1,10.3 C7.1,13.0 9.3,15.2 12,15.2 C14.7,15.2 16.9,13.0 16.9,10.3 C16.9,7.3 12,1.8 12,1.8 Z M9.8,10.2 C9.35,10.2 9.05,10.58 9.1,11.03 C9.22,12.05 9.88,12.9 10.78,13.28 C11.18,13.45 11.65,13.24 11.78,12.82 C11.91,12.4 11.68,11.96 11.28,11.8 C10.75,11.58 10.4,11.08 10.34,10.56 C10.3,10.34 10.06,10.2 9.8,10.2 Z" />
+    <!-- 内层波纹 -->
+    <path
+        android:pathData="M6.8,17.0 C8.2,18.0 10.0,18.5 12,18.5 C14.0,18.5 15.8,18.0 17.2,17.0"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeWidth="1.6"
+        android:strokeLineCap="round" />
+    <!-- 外层波纹 -->
+    <path
+        android:pathData="M3.8,19.4 C6.0,21.0 8.9,21.8 12,21.8 C15.1,21.8 18.0,21.0 20.2,19.4"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeWidth="1.7"
+        android:strokeLineCap="round" />
+</vector>

@@ -83,6 +83,9 @@ object BleShowerController {
         /** 明确失败——可以安全重试 */
         data class Failed(val message: String) : OpenOutcome
 
+        /** 设备处于非空闲运行态（他人使用中或状态滞留），不可在运行态直接下发费率 */
+        data class Occupied(val message: String) : OpenOutcome
+
         /**
          * 没确认成功。
          * ⚠️ 费率包**可能已经写进去了**，不能当成失败让用户重试，
@@ -149,7 +152,10 @@ object BleShowerController {
         loginCode: String,
         telephone: String,
         restoreTarget: ShowerOrderTarget? = null,
-        canStartNewOrder: () -> Boolean = { true }
+        canStartNewOrder: () -> Boolean = { true },
+        /** 「结束并开始」：设备被占用时先关阀、结清设备侧遗留记录、重连确认空闲后再申请费率。 */
+        forceReplace: Boolean = false,
+        onProgress: (String) -> Unit = {}
     ): OpenOutcome {
         // 签名已改为纯 Kotlin 实现（算法见 KlcxkjSigner），不再依赖 native 库，
         // 所以这里没有「加密库不可用」这条分支了。
@@ -177,7 +183,7 @@ object BleShowerController {
             .uppercase()
         if (mac.length != 12) {
             AppLogger.w("蓝牙开阀中止：MAC 长度不对（$mac）")
-            return OpenOutcome.Failed("设备缺少有效的 MAC 地址，无法蓝牙连接")
+            return OpenOutcome.Failed("设备缺少有效的蓝牙地址，无法连接")
         }
 
         // ⚠️ 连接用的地址**不等于**上面那个（服务端接口要的）地址，别把它俩"统一"成一个。
@@ -207,7 +213,7 @@ object BleShowerController {
 
         try {
             // ② 查询设备状态——protocolType 和 randomNumber 都必须用设备给的
-            val st = ble.query()
+            var st = ble.query()
                 ?: return OpenOutcome.Failed("设备无响应，请靠近后重试")
             AppLogger.i("蓝牙状态：protocol=${st.protocolType} random=${st.randomNumber} state=${st.state}")
 
@@ -224,27 +230,50 @@ object BleShowerController {
 
             if (restoreTarget != null) {
                 val original = restoreTarget.currentOrder()
-                    ?.takeIf { it.snCode == device.snCode && it.orderNo.isNotBlank() }
+                    ?.takeIf { it.snCode == device.snCode }
                     ?: return OpenOutcome.Failed("原订单无法确认，请核对设备")
-                if (st.state == 0 || st.state == STATE_PENDING_SETTLE || st.state == STATE_PENDING_SETTLE_ALT) {
-                    return OpenOutcome.Failed("原订单已结束")
+                if (st.state == 0) {
+                    ble.disconnect()
+                    return OpenOutcome.Recovered("设备已关闭")
                 }
-                if (st.state != 1 || queryCurrentOrder()?.ownedOrderNo(device.snCode) != original.orderNo ||
-                    restoreTarget.currentOrder() == null) {
-                    return OpenOutcome.Failed("原订单无法确认，请在官方 App 核对")
+                if (st.state == STATE_PENDING_SETTLE || st.state == STATE_PENDING_SETTLE_ALT) {
+                    // 阀其实已经关了，只剩设备里的遗留未结算记录：交给下面的通用补结算流程，
+                    // 不能因为「本地订单号为空」就把用户挡在这里——这台设备已经不出水了。
+                    AppLogger.i("蓝牙恢复用水：设备 state=${st.state}，先补结算")
+                } else if (st.state != 1) {
+                    return OpenOutcome.Failed("原订单无法确认，请在官方客户端核对")
+                } else {
+                    // 服务端能确认「当前使用中的订单」时，要求它就是本地这一条；确认不了
+                    // （部分项目 queryUsing 对正在出水的表返回 data=null）时按本地记录恢复，
+                    // 否则订单号没下发时用户永远进不了用水页，也就没法关阀。
+                    val confirmedOrderNo = queryCurrentOrder()?.ownedOrderNo(device.snCode)
+                    if (confirmedOrderNo != null && original.orderNo.isNotBlank() &&
+                        confirmedOrderNo != original.orderNo
+                    ) {
+                        ble.disconnect()
+                        return OpenOutcome.Recovered("原订单已被替换，请核对设备")
+                    }
+                    if (restoreTarget.currentOrder() == null) {
+                        return OpenOutcome.Failed("原订单已结束")
+                    }
+                    AppLogger.i("蓝牙恢复用水：orderNo=${original.orderNo.ifBlank { "服务端未返回" }}")
+                    return OpenOutcome.Resumed(Session(
+                        device.snCode, connectAddress, st.protocolType, st.randomNumber, "", original.orderNo,
+                        context.projectId, context.accountId, login.owner
+                    ))
                 }
-                return OpenOutcome.Resumed(Session(
-                    device.snCode, connectAddress, st.protocolType, st.randomNumber, "", original.orderNo,
-                    context.projectId, context.accountId, login.owner
-                ))
             }
 
-            val pending = PrefsHelper.pendingBleOpen(login.owner, device.snCode)
-            if (pending != null) {
+            var pending = PrefsHelper.pendingBleOpen(login.owner, device.snCode)
+            if (pending != null && !forceReplace) {
                 if (!pending.matchesDevice(login.owner, context, device.snCode, connectAddress)) {
                     return OpenOutcome.Unconfirmed("上次开启的设备信息已变化，请核对设备")
                 }
                 if (st.state == 0) {
+                    if (pending.session.consumeDate.isNotBlank()) {
+                        AppLogger.i("蓝牙待确认订单回空闲，补报失败释放预扣：sn=${device.snCode}")
+                        reportFail(loginCode, telephone, pending.session)
+                    }
                     PrefsHelper.clearPendingBleOpen(pending)
                     return OpenOutcome.Failed("设备当前空闲，请重新开启")
                 }
@@ -259,27 +288,61 @@ object BleShowerController {
                         ))
                     }
                 }
-                return OpenOutcome.Unconfirmed("上次开启结果仍未确认，请检查设备或在官方 App 核对")
+                if (InstalledPlugins.isInstalled(InstalledPlugins.BLE_IGNORE_OCCUPIED)) {
+                    return OpenOutcome.Occupied("上次开启结果未确认且设备当前非空闲，是否强制结束当前用水并重新开启？")
+                }
+                return OpenOutcome.Unconfirmed("上次开启结果仍未确认，请检查设备或在官方客户端核对")
             }
+            // 2026-10-22 真机实测：0x22 关阀并重连后，水表在「刚关阀→生成待结算记录」过渡态
+            // 首次 0x23 可能不回包（同一条 GATT 连接稍等重发即通），不能一超时就立刻拆连接重连。
+            suspend fun queryWithRetry(): DeviceQueryState? {
+                for (qAttempt in 1..3) {
+                    val q = ble.query(timeoutMs = 4_000)
+                    if (q != null) return q
+                    if (qAttempt < 3) delay(600)
+                }
+                return null
+            }
+            suspend fun reconnectAndQuery(waitForValveClose: Boolean = false): DeviceQueryState? {
+                ble.disconnect()
+                delay(600)
+                var latest: DeviceQueryState? = null
+                for (attempt in 1..3) {
+                    val connected = try {
+                        ble.connect(connectAddress) is BleConnectResult.Ready
+                    } catch (e: kotlinx.coroutines.CancellationException) {
+                        throw e
+                    } catch (_: Throwable) {
+                        false
+                    }
+                    if (!connected) {
+                        delay(400)
+                        continue
+                    }
+                    val queried = queryWithRetry()
+                    if (queried != null) {
+                        latest = queried
+                        // 刚发完 0x22 关阀时机械阀可能仍在转动（短暂保持 state=1），在同一连接上轮询等待落稳
+                        if (waitForValveClose && queried.state == 1) {
+                            for (poll in 1..4) {
+                                delay(600)
+                                val again = ble.query(timeoutMs = 4_000) ?: continue
+                                latest = again
+                                if (again.state != 1) return again
+                            }
+                        }
+                        return latest
+                    }
+                    delay(400)
+                }
+                return latest
+            }
+
             // state != 0 说明设备不是空闲
             if (st.state != 0) {
-                // state=3/6：设备**已关阀但有遗留未结算记录**（上一笔结算失败留下的）。
-                // 官方 App 此时走 confirmValveClosed(collect=true) 补结算：0x85 采集 →
-                // 上传 → 0x86 写回，清掉记录后设备回到空闲。不处理的话永远开不了阀。
-                if (st.state == STATE_PENDING_SETTLE || st.state == STATE_PENDING_SETTLE_ALT) {
-                    AppLogger.i("蓝牙设备有遗留未结算数据（state=${st.state}），先补结算")
-                    val settleResult = settlePending(ble, st, loginCode, telephone, context)
-                    if (settleResult !is SettleOutcome.Uploaded) {
-                        return OpenOutcome.Failed("设备有未结算记录，自动补结算失败，请稍后重试")
-                    }
-                    if (!settleResult.recordCleared) {
-                        return OpenOutcome.Failed("账单已结清，设备清理未确认，请靠近后重试")
-                    }
-                    // 补结算已清掉设备记录（state 回 0）。断开连接，让用户重新点一次开阀——
-                    // 重开阀需要一次全新的连接（设备在新连接里才会给出可用的会话参数）。
-                    ble.disconnect()
-                    return OpenOutcome.Recovered("上笔账单已结清，请重新开启")
-                } else if (ShowerController.isRunning(device.snCode)) {
+                if (!forceReplace && ShowerController.isRunning(device.snCode) &&
+                    st.state != STATE_PENDING_SETTLE && st.state != STATE_PENDING_SETTLE_ALT
+                ) {
                     // 本地有这台设备的活跃订单 → 是「恢复」场景：上一次没关干净 / App 被杀过，
                     // 设备其实在为自己出水。别当成「别人在用」报错，直接沿用当前会话进入
                     // 使用页——上层会保留这条 BLE 连接，让用户能关阀。
@@ -294,20 +357,123 @@ object BleShowerController {
                             orderNo = ShowerController.activeOrderFor(device.snCode)?.orderNo ?: ""
                         )
                     )
+                }
+
+                // state=3/6 且非强制换单：保持原有两步补结算逻辑（也可在补结算后重连）
+                if (!forceReplace && (st.state == STATE_PENDING_SETTLE || st.state == STATE_PENDING_SETTLE_ALT)) {
+                    onProgress("正在结清设备遗留账单…")
+                    AppLogger.i("蓝牙设备有遗留未结算数据（state=${st.state}），先补结算")
+                    val settleResult = settlePending(ble, st, loginCode, telephone, context)
+                    if (settleResult !is SettleOutcome.Uploaded) {
+                        return OpenOutcome.Failed("设备有未结算记录，自动补结算失败，请稍后重试")
+                    }
+                    if (!settleResult.recordCleared) {
+                        return OpenOutcome.Failed("账单已结清，设备清理未确认，请靠近后重试")
+                    }
+                    ble.disconnect()
+                    return OpenOutcome.Recovered("上笔账单已结清，请重新开启")
+                }
+
+                if (forceReplace) {
+                    // 「结束并开始」完整硬件状态机：
+                    // 1. 若阀门仍在出水（如 state=1），先发 0x22 关阀，再断开重连读取新状态；
+                    // 2. 关阀后若有消费记录，水表硬件必然进入 state=3/6（待采集结算态，而非直接回 0）！
+                    //    此时必须走 0x85 采集 → 上传 → 0x86 写回清掉设备记录，再断开重连拿到全新 randomNumber；
+                    // 3. 只有确认新连接上 state == 0 后，才向服务端申请我们自己的 rateOrder。
+                    if (!InstalledPlugins.isInstalled(InstalledPlugins.BLE_IGNORE_OCCUPIED)) {
+                        return OpenOutcome.Failed("请先在插件管理里安装「抢占开阀（开发中）」，再结束他人用水")
+                    }
+                    if (st.state != STATE_PENDING_SETTLE && st.state != STATE_PENDING_SETTLE_ALT) {
+                        onProgress("正在关闭当前用水阀门…")
+                        AppLogger.w("蓝牙强制换单：设备 state=${st.state}，先发 0x22 结束当前用水")
+                        if (!ble.closeValve()) {
+                            AppLogger.w("蓝牙强制换单：关阀未确认")
+                            return OpenOutcome.Failed("未能结束当前用水，设备暂不允许关阀或信号弱，请靠近重试")
+                        }
+                        onProgress("正在确认设备关阀状态…")
+                        st = reconnectAndQuery(waitForValveClose = true)
+                            ?: return OpenOutcome.Unconfirmed("已结束当前用水，但重连设备无响应，请稍后重试")
+                        AppLogger.i("蓝牙强制换单：关阀重连后设备 state=${st.state}")
+                    }
+
+                    var uploadedPendingRecord = false
+                    if (st.state == STATE_PENDING_SETTLE || st.state == STATE_PENDING_SETTLE_ALT) {
+                        onProgress("正在清理设备上一笔记录…")
+                        AppLogger.i("蓝牙强制换单：关阀后设备处于待结算态（state=${st.state}），执行采集清理")
+                        val settleResult = settlePending(ble, st, loginCode, telephone, context)
+                        if (settleResult !is SettleOutcome.Uploaded) {
+                            ble.disconnect()
+                            val detail = (settleResult as? SettleOutcome.PartialSettlement)?.message
+                                ?.let { com.hualala.linyu.utils.UserFeedback.message(it, "") }
+                                .orEmpty()
+                            val suffix = if (detail.isNotBlank()) "（$detail）" else ""
+                            return OpenOutcome.Failed("已关闭阀门，但清理设备上一笔记录失败$suffix，请稍后重试")
+                        }
+                        uploadedPendingRecord = true
+                        if (!settleResult.recordCleared) {
+                            ble.disconnect()
+                            return OpenOutcome.Failed("已关闭阀门并上传记录，但设备清理未确认，请靠近后重试")
+                        }
+                        // 补结算写回 0x86 后，必须断开重连才能在下次连接里拿到新的可用会话参数（避免 226）
+                        onProgress("正在重新连接设备…")
+                        st = reconnectAndQuery(waitForValveClose = false)
+                            ?: return OpenOutcome.Failed("已结束当前用水并结清记录，但重新连接失败，请再次点击开始")
+                        AppLogger.i("蓝牙强制换单：清理记录重连后设备 state=${st.state}")
+                    }
+
+                    if (st.state != 0) {
+                        ble.disconnect()
+                        // ⚠️ 文案严禁包含英文字母（如 state=），否则会被 UserFeedback.message 过滤成通用「开启失败，请重试」！
+                        return OpenOutcome.Failed(
+                            if (st.state == 1) "已发送关阀指令，但阀门仍在开启状态（可能处于设备保护期），请稍后重试"
+                            else "已发送关阀指令，但设备尚未回到空闲（状态码 ${st.state}），请稍后重试"
+                        )
+                    }
+                    pending?.let { p ->
+                        if (!uploadedPendingRecord && p.session.consumeDate.isNotBlank()) {
+                            reportFail(loginCode, telephone, p.session)
+                        }
+                        PrefsHelper.clearPendingBleOpen(p)
+                        pending = null
+                    }
+                    onProgress("正在获取计费信息并开启…")
+                    AppLogger.w("蓝牙强制换单：设备已确认空闲（state=0），开始正常开阀")
                 } else {
-                    return OpenOutcome.Failed("设备正在使用中")
+                    // 严禁在 state != 0 时直接向服务端申请 rateOrder：实测设备运行态拒收 0x21（8s 超时），
+                    // 服务端却已建单扣预扣，会直接制造挂单。必须走二次确认的「结束并开始」(forceReplace)。
+                    val msg = if (InstalledPlugins.isInstalled(InstalledPlugins.BLE_IGNORE_OCCUPIED)) {
+                        "设备当前正在使用中，是否结束当前用水并重新开启？"
+                    } else {
+                        "设备当前正在使用中。若前一位已用完未关水，可在「我的」页插件管理中安装「抢占开阀（开发中）」后结束当前用水并开启"
+                    }
+                    return OpenOutcome.Occupied(msg)
                 }
             }
 
+            if (forceReplace && st.state == 0) {
+                pending?.let { p ->
+                    if (p.session.consumeDate.isNotBlank()) {
+                        reportFail(loginCode, telephone, p.session)
+                    }
+                    PrefsHelper.clearPendingBleOpen(p)
+                    pending = null
+                }
+            }
+
+            fun failMessage(reason: String): String {
+                val cleanReason = com.hualala.linyu.utils.UserFeedback.message(reason, "获取计费信息失败，请重试")
+                return if (forceReplace) "已结束当前用水，但本次开启失败：$cleanReason" else cleanReason
+            }
+
             // ③ 向服务端要费率包
-            if (!canStartNewOrder()) return OpenOutcome.Failed("设备选择已变化，请刷新后重试")
+            if (!canStartNewOrder()) return OpenOutcome.Failed(failMessage("设备选择已变化，请刷新后重试"))
             val signature = BleSignBuilder.signRateOrder(
                 loginCode = loginCode,
                 telephone = telephone,
                 deviceId = device.deviceId.toString(),
                 xfModel = XF_MODEL,
                 randomNumber = st.randomNumber
-            ) ?: return OpenOutcome.Failed("设备验证失败，请重新登录")
+            ) ?: return OpenOutcome.Failed(failMessage("设备验证失败，请重新登录"))
 
             val resp = NetworkModule.apiService.bluetoothRateOrderSafe(
                 deviceId = device.deviceId.toString(),
@@ -324,7 +490,7 @@ object BleShowerController {
             if (!resp.success || resp.data == null) {
                 val msg = resp.displayMessage ?: "获取计费信息失败，请重试"
                 AppLogger.w("蓝牙开阀失败：$msg")
-                return OpenOutcome.Failed(msg)
+                return OpenOutcome.Failed(failMessage(msg))
             }
 
             val downDataHex = resp.data.downData.orEmpty()
@@ -333,7 +499,7 @@ object BleShowerController {
             // 费率包不合法就绝不能往设备里写——写进去的东西不对，后果不是"失败"而是"扣错钱"
             if (downBytes == null || downBytes.isEmpty()) {
                 AppLogger.e("费率包无效：${downDataHex.take(64)}", null)
-                return OpenOutcome.Failed("获取计费信息失败，请重试")
+                return OpenOutcome.Failed(failMessage("获取计费信息失败，请重试"))
             }
 
             // ④ 写入费率包——这一步真正开阀
@@ -428,7 +594,9 @@ object BleShowerController {
             signature = signature,
             auth = context.fields()
         )
-        if (resp.errorCode !in UPLOAD_OK_CODES || resp.data == null) {
+        val accepted = resp.success || resp.errorCode in UPLOAD_OK_CODES
+        val allowNullData = resp.errorCode == 206 || resp.errorCode == 209
+        if (!accepted || (resp.data == null && !allowNullData)) {
             // 170「签名错误」= 签名原文与上传字段不一致（已统一小写，若复现带日志反馈）。
             if (resp.errorCode == ERROR_SIGNATURE_REJECTED) {
                 AppLogger.e("结算上传被拒（170）：签名与上传字段不一致，请带日志反馈", null)
@@ -438,9 +606,9 @@ object BleShowerController {
             return SettleOutcome.PartialSettlement(resp.displayMessage ?: "上传失败")
         }
         // 解密 clData → 0x86 写回，清掉设备记录（纯 Kotlin AES，见 KlcxkjCrypto）
-        val clData = resp.data.clData.orEmpty()
+        val clData = resp.data?.clData.orEmpty()
         val plain = KlcxkjCrypto.decryptByAes(clData)
-        val dataHex = plain?.substringAfter("-", "")?.takeIf { it.isNotBlank() }
+        val dataHex = plain?.let { if ('-' in it) it.substringAfter("-") else it }?.takeIf { it.isNotBlank() }
         val backBytes = dataHex?.let { BleFrame.fromHex(it) }
         val recordCleared = BleSettlementCleanup.confirm(
             writeBack = {
@@ -453,8 +621,8 @@ object BleShowerController {
             readState = { ble.query(timeoutMs = 4_000)?.state }
         )
         AppLogger.i(if (recordCleared) "结算后设备已空闲，记录已清" else "账单已结清，设备清理未确认")
-        AppLogger.i("结算上传成功，upMoney=${resp.data.upMoney}")
-        return SettleOutcome.Uploaded(resp.data.upMoney, recordCleared)
+        AppLogger.i("结算上传成功，upMoney=${resp.data?.upMoney}")
+        return SettleOutcome.Uploaded(resp.data?.upMoney, recordCleared)
     }
 
     /**
@@ -481,8 +649,7 @@ object BleShowerController {
         // 数据会被服务端判 226「加密校验失败」（账单停在 0.0）；而"重新连接后采集"的
         // 数据能被接受（补结算路径稳定成功，见 openValve 的 state=3 分支）。
         ble.disconnect()
-        // 先**立即**试一次重连；BLE 栈偶尔还没处理完上一次断开，失败就稍等再试一次。
-        // （原实现是无条件 `delay(400)` 再连——成功路径白等 400ms。）
+        delay(600)
         suspend fun tryReconnect(): Boolean = try {
             ble.connect(session.mac) is BleConnectResult.Ready
         } catch (t: Throwable) {
@@ -499,13 +666,30 @@ object BleShowerController {
             return SettleOutcome.PartialSettlement("已关闭，结算待完成；再次连接后重试")
         }
 
-        // ③ 查设备状态 → 采集 + 上传 + 写回（复用补结算流程）
-        val st = ble.query()
+        // ③ 查设备状态（过渡态允许重试 + 等机械阀从 state=1 落稳到待结算态） → 采集 + 上传 + 写回
+        var st: DeviceQueryState? = null
+        for (qAttempt in 1..3) {
+            st = ble.query(timeoutMs = 4_000)
+            if (st != null) break
+            if (qAttempt < 3) delay(600)
+        }
+        if (st != null && st.state == 1) {
+            for (poll in 1..4) {
+                delay(600)
+                val again = ble.query(timeoutMs = 4_000) ?: continue
+                st = again
+                if (again.state != 1) break
+            }
+        }
         if (st == null) {
             AppLogger.w("关阀重连后读取状态失败")
             return SettleOutcome.PartialSettlement("已关闭，结算待完成；再次连接后重试")
         }
         AppLogger.i("关阀重连后设备状态：state=${st.state} random=${st.randomNumber}")
+        if (st.state == 0) {
+            AppLogger.i("关阀重连后设备已空闲，无需采集写回")
+            return SettleOutcome.Uploaded(null, recordCleared = true)
+        }
         val context = try { sessionContext(session, loginCode) }
         catch (e: kotlinx.coroutines.CancellationException) { throw e }
         catch (_: Exception) { return SettleOutcome.PartialSettlement("已关闭，账户待核对，请重新登录后结算") }

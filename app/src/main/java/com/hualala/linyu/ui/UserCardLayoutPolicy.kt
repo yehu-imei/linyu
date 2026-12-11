@@ -25,7 +25,8 @@ internal object UserCardLayoutPolicy {
     val featureDefaults = listOf(
         UserCardType.NOTIFY,
         UserCardType.TREND,
-        UserCardType.KEEP_SCREEN_ON
+        UserCardType.KEEP_SCREEN_ON,
+        UserCardType.AUTO_DEDUCT
     )
 
     fun restorePages(
@@ -35,6 +36,7 @@ internal object UserCardLayoutPolicy {
         featureSaved: String?
     ): CardPages {
         val group = UserCardType.FEATURE_MANAGEMENT
+        val plugins = UserCardType.PLUGIN_MANAGEMENT
         val useLegacy = profileSaved.isBlank() && settingsSaved.isBlank() && legacySaved.isNotBlank()
         val legacy = if (useLegacy) parse(legacySaved) else emptyList()
         val profileSource = if (useLegacy) legacy.filter { it in profileDefaults } else parse(profileSaved)
@@ -42,13 +44,13 @@ internal object UserCardLayoutPolicy {
         val profile = profileSource.filterNot { it == group }.distinct().toMutableList()
         val availableSettings = settingsSource.filterNot { it in profile }
         val savedFeatures = featureSaved?.let(::parse).orEmpty()
-        val features = if (featureSaved == null) {
+        val features = (if (featureSaved == null) {
             // Carry over the existing Settings order without pulling explicitly moved cards out of Profile.
             val formerSettings = availableSettings.filter { it in featureDefaults }
             (formerSettings + featureDefaults).distinct().filterNot { it in profile }
         } else {
             savedFeatures.filter { it in featureDefaults && it !in profile }.distinct()
-        }
+        }).toMutableList()
         val settings = availableSettings
             .mapNotNull {
                 when {
@@ -67,7 +69,9 @@ internal object UserCardLayoutPolicy {
         val assigned = (profile + settings + features).toMutableSet()
 
         profileDefaults.filterTo(profile) { assigned.add(it) }
-        settingsDefaults.filterTo(settings) { assigned.add(it) }
+        settingsDefaults.filterTo(settings) { it != plugins && assigned.add(it) }
+        if (assigned.add(plugins)) settings.add(settings.indexOf(group) + 1, plugins)
+        if (assigned.add(UserCardType.AUTO_DEDUCT)) features.add(UserCardType.AUTO_DEDUCT)
         featureDefaults.filterTo(settings) { assigned.add(it) }
         return CardPages(profile, settings, features)
     }

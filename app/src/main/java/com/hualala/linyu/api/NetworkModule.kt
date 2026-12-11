@@ -1,11 +1,10 @@
 package com.hualala.linyu.api
 
-import com.hualala.linyu.BuildConfig
+import com.google.gson.JsonParser
 import com.hualala.linyu.utils.AppLogger
 import com.hualala.linyu.utils.PrefsHelper
 import okhttp3.Interceptor
 import okhttp3.OkHttpClient
-import okhttp3.logging.HttpLoggingInterceptor
 import retrofit2.Retrofit
 import retrofit2.converter.gson.GsonConverterFactory
 
@@ -51,27 +50,58 @@ object NetworkModule {
         response
     }
 
-    /** 应用内日志拦截器：始终生效，把每个请求/响应写入 AppLogger（自动脱敏），供 App 内查看 */
+    /**
+     * 应用内日志拦截器：仅记录诊断所需的单行摘要与失败原因（对齐 iOS ApiClient），
+     * 不打印原始请求体/响应体（避免把姓名、学号、历史账单、学校坐标等无关个人信息塞进日志），
+     * 同时静默过滤 25 秒一次的钱包心跳成功轮询与正常的协程取消。
+     */
     private val appLogInterceptor = Interceptor { chain ->
         val req = chain.request()
+        val path = req.url.encodedPath
+        val proj = req.header("Config-Project") ?: "-"
         val start = System.currentTimeMillis()
-        val reqBody = runCatching {
-            val buffer = okio.Buffer()
-            req.body?.writeTo(buffer)
-            buffer.readUtf8()
-        }.getOrDefault("")
         try {
             val resp = chain.proceed(req)
             val took = System.currentTimeMillis() - start
-            val respBody = runCatching { resp.peekBody(4096).string() }.getOrDefault("")
-            AppLogger.i(
-                "HTTP ${resp.code} ${req.method} ${req.url.encodedPath} (${took}ms) project=${req.header("Config-Project") ?: "-"}" +
-                    (if (reqBody.isNotEmpty()) "\n  req: ${reqBody.take(300)}" else "") +
-                    (if (respBody.isNotEmpty()) "\n  resp: ${respBody.take(400)}" else "")
-            )
+            val peeked = runCatching { resp.peekBody(2048).string() }.getOrDefault("")
+            var bizSuccess: Boolean? = null
+            var bizCode: Int? = null
+            var bizMsg: String? = null
+            if (peeked.startsWith("{")) {
+                runCatching {
+                    val obj = JsonParser.parseString(peeked).asJsonObject
+                    bizSuccess = obj.get("success")?.takeIf { !it.isJsonNull }?.asBoolean
+                    bizCode = obj.get("errorCode")?.takeIf { !it.isJsonNull }?.asInt
+                    bizMsg = (obj.get("errorMessage")?.takeIf { !it.isJsonNull }?.asString
+                        ?: obj.get("msg")?.takeIf { !it.isJsonNull }?.asString)?.take(80)
+                }
+            }
+            // 25s 挤号心跳（GET /account/wallet）正常成功时不刷屏，仅失败或异常时记录
+            val isQuietWalletPoll = path == "/account/wallet" && resp.code == 200 && bizSuccess == true
+            if (!isQuietWalletPoll) {
+                if (resp.isSuccessful && bizSuccess != false) {
+                    val codeSuffix = bizCode?.takeIf { it != 0 }?.let { " code=$it" }.orEmpty()
+                    AppLogger.i("HTTP ${resp.code} ${req.method} $path (${took}ms) project=$proj$codeSuffix")
+                } else {
+                    val detail = listOfNotNull(
+                        bizCode?.let { "code=$it" },
+                        bizMsg?.takeIf { it.isNotBlank() }?.let { "msg=$it" }
+                    ).joinToString(" ")
+                    AppLogger.w(
+                        "HTTP ${resp.code} ${req.method} $path (${took}ms) project=$proj" +
+                            if (detail.isNotEmpty()) " [$detail]" else ""
+                    )
+                }
+            }
             resp
         } catch (e: Exception) {
-            AppLogger.e("HTTP FAIL ${req.method} ${req.url.encodedPath}", e)
+            val took = System.currentTimeMillis() - start
+            val canceled = chain.call().isCanceled() ||
+                e.message?.equals("Canceled", ignoreCase = true) == true ||
+                e.message?.contains("Socket closed", ignoreCase = true) == true
+            if (!canceled) {
+                AppLogger.w("HTTP FAIL ${req.method} $path (${took}ms): ${e.javaClass.simpleName}: ${e.message ?: ""}")
+            }
             throw e
         }
     }
@@ -79,12 +109,6 @@ object NetworkModule {
     private val okHttpClient = OkHttpClient.Builder()
         .addInterceptor(authInterceptor)
         .addInterceptor(appLogInterceptor)
-        .apply {
-            if (BuildConfig.DEBUG) {
-                // 原始 BODY 含 token / 账户 / 手机号；诊断统一用上面的脱敏日志。
-                addInterceptor(HttpLoggingInterceptor { AppLogger.i(it) }.apply { level = HttpLoggingInterceptor.Level.BASIC })
-            }
-        }
         .build()
 
     val apiService: QzxyService = Retrofit.Builder()

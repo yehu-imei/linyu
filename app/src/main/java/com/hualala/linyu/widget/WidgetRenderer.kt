@@ -713,7 +713,7 @@ object WidgetRenderer {
      * 设备名经过 DeviceInfo.formatDeviceName 处理过，分段之间用空格连接
      * （「龙川北苑 3号楼南 320房」），所以按空白取最后一段即可。
      */
-    private fun shortName(full: String): String =
+    internal fun shortName(full: String): String =
         full.trim().split(' ', '　', '-').lastOrNull { it.isNotBlank() } ?: full
 
     /**

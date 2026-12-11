@@ -100,6 +100,7 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.zIndex
 import kotlin.math.roundToInt
 import com.hualala.linyu.R
+import com.hualala.linyu.data.InstalledPlugins
 import com.hualala.linyu.data.PluginListing
 import com.hualala.linyu.data.PluginManifest
 import com.hualala.linyu.data.PluginRepository
@@ -118,6 +119,7 @@ internal fun PluginManagementScreen(
     onMove: (String, Int) -> Unit,
     onInstall: (PluginManifest) -> Boolean,
     onUninstall: (String) -> Boolean,
+    onSyncMetadata: (List<PluginListing>) -> Int = { InstalledPlugins.syncMetadata(it) },
     onMessage: (String) -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -159,12 +161,15 @@ internal fun PluginManagementScreen(
             try {
                 val entries = PluginRepository.fetchCatalog()
                 catalog = entries
+                val syncedCount = onSyncMetadata(entries)
                 if (reportUpdates) {
                     val count = currentInstalled.count { updateFor(it, entries) != null }
                     onMessage(when {
                         currentInstalled.isEmpty() -> "暂无已安装的插件"
-                        count == 0 -> "插件均为最新版本"
-                        else -> "有 $count 个插件可更新"
+                        count > 0 && syncedCount > 0 -> "有 $count 个插件可更新，已更新 $syncedCount 个插件信息"
+                        count > 0 -> "有 $count 个插件可更新"
+                        syncedCount > 0 -> "已更新 $syncedCount 个插件信息"
+                        else -> "插件均为最新版本"
                     })
                 }
             } catch (e: CancellationException) {
@@ -217,9 +222,12 @@ internal fun PluginManagementScreen(
                     catalogFailed = true
                     throw e
                 }
+                val targetIds = targets.mapTo(HashSet()) { it.id }
+                val syncedCount = onSyncMetadata(catalog.filter { it.manifest.id in targetIds })
                 val updates = targets.mapNotNull { updateFor(it, catalog) }
                 if (updates.isEmpty()) {
-                    onMessage("选中的插件均为最新版本")
+                    if (syncedCount > 0 && selection != null) selection = null
+                    onMessage(if (syncedCount > 0) "已更新 $syncedCount 个插件信息" else "选中的插件均为最新版本")
                     return@launch
                 }
                 val failed = updates.filterNot { entry ->
@@ -342,7 +350,8 @@ internal fun PluginManagementScreen(
             }
 
             if (showingMarket) {
-                val entries = catalog
+                val installedIds = installed.mapTo(HashSet()) { it.id }
+                val entries = sortCatalogUninstalledFirst(catalog, installedIds)
                 when {
                     entries.isEmpty() && catalogFailed -> PluginMessage("无法读取插件目录") {
                         TextButton(onClick = { checkCatalog(reportUpdates = false) }) { Text("重试") }

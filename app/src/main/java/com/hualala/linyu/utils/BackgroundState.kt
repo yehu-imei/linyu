@@ -33,6 +33,7 @@ object BackgroundState {
     private var _home by mutableStateOf(BgConfig())
     private var _shower by mutableStateOf(BgConfig())
     private var _imageVersion by mutableStateOf(0)
+    private val dirtyScopes = HashSet<String>()
 
     val home: BgConfig get() = _home
     val shower: BgConfig get() = _shower
@@ -45,6 +46,7 @@ object BackgroundState {
 
     /** App 启动时从持久化恢复（两套都读） */
     fun refresh() {
+        dirtyScopes.clear()
         _home = readConfig(BackgroundManager.SCOPE_HOME)
         _shower = readConfig(BackgroundManager.SCOPE_SHOWER)
     }
@@ -57,8 +59,31 @@ object BackgroundState {
     fun setBrightness(scope: String, v: Float) { write(scope, config(scope).copy(brightness = v)) }
     fun setThemeColor(scope: String, v: Int?) { write(scope, config(scope).copy(themeColor = v)) }
 
+    /**
+     * 滑块拖动期间仅更新内存态 Compose State 以实时预览，避免每帧触发 EncryptedSharedPreferences
+     * 主线程 AES-256 同步加密导致掉帧；松手或退出页面时调 [commit] 一次性持久化。
+     */
+    fun previewOpacity(scope: String, v: Float) { preview(scope, config(scope).copy(opacity = v)) }
+    fun previewBlur(scope: String, v: Float) { preview(scope, config(scope).copy(blur = v)) }
+    fun previewBrightness(scope: String, v: Float) { preview(scope, config(scope).copy(brightness = v)) }
+
+    fun commit(scope: String) {
+        if (!dirtyScopes.remove(scope)) return
+        persist(scope, config(scope))
+    }
+
+    private fun preview(scope: String, cfg: BgConfig) {
+        if (scope == BackgroundManager.SCOPE_SHOWER) _shower = cfg else _home = cfg
+        dirtyScopes.add(scope)
+    }
+
     private fun write(scope: String, cfg: BgConfig) {
         if (scope == BackgroundManager.SCOPE_SHOWER) _shower = cfg else _home = cfg
+        dirtyScopes.remove(scope)
+        persist(scope, cfg)
+    }
+
+    private fun persist(scope: String, cfg: BgConfig) {
         PrefsHelper.bgPutBool(scope, "enabled", cfg.enabled)
         PrefsHelper.bgPutFloat(scope, "opacity", cfg.opacity)
         PrefsHelper.bgPutFloat(scope, "blur", cfg.blur)

@@ -8,12 +8,12 @@ import com.google.gson.Gson
 import com.google.gson.JsonParser
 import com.hualala.linyu.api.NetworkModule
 import com.hualala.linyu.api.ProjectAuthContext
+import com.hualala.linyu.data.AutoDeductOrder
 import com.hualala.linyu.data.ManualBalance
 import com.hualala.linyu.data.PendingSettlement
 import com.hualala.linyu.data.PendingBleOpen
 import com.hualala.linyu.data.BillHistoryCache
 import com.hualala.linyu.data.ConsumptionCachePolicy
-import com.hualala.linyu.data.RoomBindingPlugin
 import com.hualala.linyu.data.PluginRepository
 import com.hualala.linyu.data.UseCodeQuota
 import com.hualala.linyu.data.shouldPreserveForRecovery
@@ -91,7 +91,6 @@ object PrefsHelper {
             // 日志脱敏只认手机号之类，这里只写一句「发生了降级」，不带任何凭证
             AppLogger.w("加密存储初始化失败，本次运行使用明文存储（$FILE_PLAIN）")
         }
-        RoomBindingPlugin.migrateLegacyBinding()
     }
 
     // ── Auth ──
@@ -266,13 +265,10 @@ object PrefsHelper {
         prefs.edit().putString("featurePlugin.$id", manifest).apply()
     }
 
-    internal fun updateRoomBindingManifest(manifest: String?) {
-        val editor = prefs.edit()
-        if (manifest == null) {
-            editor.remove("roomBindingManifest").remove("boundRoom")
-        } else {
-            editor.putString("roomBindingManifest", manifest)
-        }
+    internal fun updateRoomBindingManifest(manifest: String) {
+        // 缺少保存值时使用内置版本，空值记录用户卸载。
+        val editor = prefs.edit().putString("roomBindingManifest", manifest)
+        if (manifest.isEmpty()) editor.remove("boundRoom")
         editor.apply()
     }
 
@@ -546,6 +542,194 @@ object PrefsHelper {
     internal fun restoreLegacyNotificationOptions() {
         prefs.edit().remove("notifyInUse").remove("notifyFinished")
             .remove("notifyAutoClose").remove("notifyAlert").apply()
+    }
+
+    private const val LEGACY_AUTO_DEDUCT_OWNER = "autoDeductOwner"
+    private const val AUTO_DEDUCT_OWNERS = "autoDeductOwnersJson"
+    private const val AUTO_DEDUCT_CONFIGURED = "autoDeductConfigured"
+    private const val LEGACY_AUTO_DEDUCT_ORDER = "lastAutoDeductOrder"
+    private const val AUTO_DEDUCT_ORDERS = "autoDeductOrdersJson"
+    private const val AUTO_DEDUCT_ATTEMPTED_DATES = "autoDeductAttemptedDatesJson"
+
+    private data class OwnerAttemptedDates(
+        val owner: String,
+        val dates: List<String>
+    )
+
+    @Synchronized private fun readAutoDeductOwners(): Set<String> {
+        val current = prefs.getString(AUTO_DEDUCT_OWNERS, null)?.let { raw ->
+            runCatching { gson.fromJson(raw, Array<String>::class.java)?.filter { it.isNotBlank() }?.toSet() }.getOrNull()
+        }
+        if (current != null) return current
+        val legacy = prefs.getString(LEGACY_AUTO_DEDUCT_OWNER, "").orEmpty()
+        return if (legacy.isNotBlank()) setOf(legacy) else emptySet()
+    }
+
+    @Synchronized internal fun isAutoDeductConfigured(): Boolean =
+        prefs.getBoolean(AUTO_DEDUCT_CONFIGURED, false) ||
+            prefs.contains(AUTO_DEDUCT_OWNERS) ||
+            prefs.contains(LEGACY_AUTO_DEDUCT_OWNER)
+
+    /**
+     * 兼容已安装「自动代扣」插件但尚未写入过开关记录的场景（例如从旧测试包覆盖升级）：
+     * 首次为当前登录账号开启一次并落盘 configured 标记，此后用户手动关闭或切换其他账号均严格按账号记录生效。
+     */
+    @Synchronized internal fun ensureInstalledAutoDeductInitialized(owner: String) {
+        if (owner.isBlank()) return
+        if (!com.hualala.linyu.data.InstalledPlugins.isInstalled(com.hualala.linyu.data.InstalledPlugins.AUTO_DEDUCT)) return
+        if (isAutoDeductConfigured()) return
+        setAutoDeductEnabled(owner, true)
+    }
+
+    @Synchronized internal fun isAutoDeductEnabled(owner: String): Boolean =
+        owner.isNotBlank() && owner in readAutoDeductOwners()
+
+    @Synchronized internal fun setAutoDeductEnabled(owner: String, enabled: Boolean) {
+        if (owner.isBlank()) return
+        val updated = readAutoDeductOwners().let { if (enabled) it + owner else it - owner }
+        val editor = prefs.edit()
+            .remove(LEGACY_AUTO_DEDUCT_OWNER)
+            .putBoolean(AUTO_DEDUCT_CONFIGURED, true)
+        if (updated.isEmpty()) editor.remove(AUTO_DEDUCT_OWNERS)
+        else editor.putString(AUTO_DEDUCT_OWNERS, gson.toJson(updated.toTypedArray()))
+        editor.apply()
+    }
+
+    @Synchronized internal fun clearAutoDeductConsent() {
+        prefs.edit()
+            .remove(LEGACY_AUTO_DEDUCT_OWNER)
+            .remove(AUTO_DEDUCT_OWNERS)
+            .remove(AUTO_DEDUCT_CONFIGURED)
+            .apply()
+    }
+
+    @Synchronized private fun readAutoDeductOrders(): Map<String, AutoDeductOrder> {
+        prefs.getString(AUTO_DEDUCT_ORDERS, null)?.let { raw ->
+            runCatching {
+                gson.fromJson(raw, Array<AutoDeductOrder>::class.java)
+                    ?.filter { it.owner.isNotBlank() }
+                    ?.associateBy { it.owner }
+            }.getOrNull()?.let { return it }
+        }
+        val legacy = prefs.getString(LEGACY_AUTO_DEDUCT_ORDER, null)?.let { raw ->
+            runCatching { gson.fromJson(raw, AutoDeductOrder::class.java) }.getOrNull()
+        }?.takeIf { it.owner.isNotBlank() }
+        return if (legacy != null) mapOf(legacy.owner to legacy) else emptyMap()
+    }
+
+    @Synchronized internal fun lastAutoDeductOrder(owner: String = com.hualala.linyu.api.NetworkModule.session().owner): AutoDeductOrder? {
+        val all = readAutoDeductOrders()
+        return if (owner.isNotBlank()) all[owner] else all.values.singleOrNull()
+    }
+
+    @Synchronized internal fun rememberAutoDeductOrder(owner: String, orderNo: String) {
+        if (owner.isBlank()) return
+        val all = readAutoDeductOrders()
+        val previous = all[owner]
+        if (previous != null && previous.orderNo == orderNo) return
+        val updated = all + (owner to AutoDeductOrder(owner, orderNo))
+        prefs.edit()
+            .remove(LEGACY_AUTO_DEDUCT_ORDER)
+            .putString(AUTO_DEDUCT_ORDERS, gson.toJson(updated.values.toTypedArray()))
+            .apply()
+    }
+
+    @Synchronized internal fun claimAutoDeductOrder(order: AutoDeductOrder): Boolean {
+        val all = readAutoDeductOrders()
+        if (all[order.owner] != order || order.attempted || !isAutoDeductEnabled(order.owner)) return false
+        val updated = all + (order.owner to order.copy(attempted = true))
+        // 先同步落盘这次尝试（由调用方放在 IO 调度器执行），进程退出或扣款回执丢失后也不会自动再扣一遍。
+        return prefs.edit()
+            .remove(LEGACY_AUTO_DEDUCT_ORDER)
+            .putString(AUTO_DEDUCT_ORDERS, gson.toJson(updated.values.toTypedArray()))
+            .commit()
+    }
+
+    @Synchronized internal fun clearAutoDeductOrder(owner: String, orderNo: String) {
+        if (owner.isBlank()) return
+        val all = readAutoDeductOrders()
+        val existing = all[owner] ?: return
+        if (existing.orderNo != orderNo) return
+        val updated = all - owner
+        val editor = prefs.edit().remove(LEGACY_AUTO_DEDUCT_ORDER)
+        if (updated.isEmpty()) editor.remove(AUTO_DEDUCT_ORDERS)
+        else editor.putString(AUTO_DEDUCT_ORDERS, gson.toJson(updated.values.toTypedArray()))
+        editor.apply()
+    }
+
+    @Synchronized internal fun clearAllAutoDeductOrders(owner: String) {
+        if (owner.isBlank()) return
+        val all = readAutoDeductOrders()
+        if (owner !in all) return
+        val updated = all - owner
+        val editor = prefs.edit().remove(LEGACY_AUTO_DEDUCT_ORDER)
+        if (updated.isEmpty()) editor.remove(AUTO_DEDUCT_ORDERS)
+        else editor.putString(AUTO_DEDUCT_ORDERS, gson.toJson(updated.values.toTypedArray()))
+        editor.apply()
+    }
+
+    @Synchronized private fun readAttemptedAutoDeductMap(): Map<String, Set<String>> {
+        val raw = prefs.getString(AUTO_DEDUCT_ATTEMPTED_DATES, null) ?: return emptyMap()
+        return runCatching {
+            gson.fromJson(raw, Array<OwnerAttemptedDates>::class.java)
+                ?.filter { it.owner.isNotBlank() }
+                ?.associate { it.owner to it.dates.map(String::trim).filter(String::isNotEmpty).toSet() }
+                ?.filterValues { it.isNotEmpty() }
+        }.getOrNull() ?: emptyMap()
+    }
+
+    private fun serializeAttemptedMap(map: Map<String, Set<String>>): String =
+        gson.toJson(map.entries.filter { it.key.isNotBlank() && it.value.isNotEmpty() }
+            .map { OwnerAttemptedDates(it.key, it.value.sorted()) }
+            .toTypedArray())
+
+    @Synchronized internal fun attemptedAutoDeductDates(owner: String): Set<String> =
+        if (owner.isBlank()) emptySet() else readAttemptedAutoDeductMap()[owner].orEmpty()
+
+    @Synchronized internal fun claimAutoDeductDate(owner: String, consumeDate: String): Boolean {
+        val normalized = consumeDate.trim()
+        if (owner.isBlank() || normalized.isEmpty() || !isAutoDeductEnabled(owner)) return false
+        val map = readAttemptedAutoDeductMap()
+        val current = map[owner].orEmpty()
+        if (normalized in current) return false
+        val updated = map + (owner to (current + normalized))
+        // 发代扣请求前先同步落盘，断网超时或进程退出后绝不自动二次扣款。
+        return prefs.edit()
+            .putString(AUTO_DEDUCT_ATTEMPTED_DATES, serializeAttemptedMap(updated))
+            .commit()
+    }
+
+    @Synchronized internal fun unclaimAutoDeductDate(owner: String, consumeDate: String) {
+        val normalized = consumeDate.trim()
+        if (owner.isBlank() || normalized.isEmpty()) return
+        val map = readAttemptedAutoDeductMap()
+        val current = map[owner] ?: return
+        if (normalized !in current) return
+        val nextSet = current - normalized
+        val updated = if (nextSet.isEmpty()) map - owner else map + (owner to nextSet)
+        val editor = prefs.edit()
+        if (updated.isEmpty()) editor.remove(AUTO_DEDUCT_ATTEMPTED_DATES)
+        else editor.putString(AUTO_DEDUCT_ATTEMPTED_DATES, serializeAttemptedMap(updated))
+        editor.commit()
+    }
+
+    @Synchronized internal fun retainAttemptedAutoDeductDates(owner: String, stillUnpaidDates: Set<String>) {
+        if (owner.isBlank()) return
+        val map = readAttemptedAutoDeductMap()
+        val current = map[owner] ?: return
+        val normalizedUnpaid = stillUnpaidDates.map(String::trim).toSet()
+        val retained = current.intersect(normalizedUnpaid)
+        if (retained == current) return
+        val updated = if (retained.isEmpty()) map - owner else map + (owner to retained)
+        val editor = prefs.edit()
+        if (updated.isEmpty()) editor.remove(AUTO_DEDUCT_ATTEMPTED_DATES)
+        else editor.putString(AUTO_DEDUCT_ATTEMPTED_DATES, serializeAttemptedMap(updated))
+        editor.apply()
+    }
+
+    @Synchronized internal fun clearSettledAutoDeductByDate(owner: String, consumeDate: String) {
+        if (owner.isBlank() || consumeDate.isBlank()) return
+        unclaimAutoDeductDate(owner, consumeDate)
     }
 
     /** 仅在使用页前台显示期间保持屏幕常亮，默认关闭。 */

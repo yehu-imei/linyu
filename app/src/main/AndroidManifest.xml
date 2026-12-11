@@ -157,6 +157,18 @@
                 android:value="在桌面小组件上直接开/关蓝牙水表：连接设备并下发费率或关阀指令，完成后同步状态" />
         </service>
 
+        <!-- 控制中心（快捷设置）磁贴：一键开启或关闭上次使用的设备，与 1x1 小组件行为一致 -->
+        <service
+            android:name=".service.QuickWaterTileService"
+            android:exported="true"
+            android:icon="@drawable/ic_qs_water"
+            android:label="@string/qs_tile_label"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+        </service>
+
         <!-- 日志导出用 FileProvider -->
         <provider
             android:name="androidx.core.content.FileProvider"

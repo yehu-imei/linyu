@@ -215,6 +215,38 @@ internal fun KeepScreenOnCard() {
     }
 }
 
+@Composable
+internal fun AutoDeductCard() {
+    val owner = NetworkModule.session().takeIf { it.loginCode.isNotEmpty() }?.owner.orEmpty()
+    if (owner.isNotEmpty()) PrefsHelper.ensureInstalledAutoDeductInitialized(owner)
+    var enabled by remember(owner) { mutableStateOf(PrefsHelper.isAutoDeductEnabled(owner)) }
+    BaseCard {
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(20.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Column(Modifier.weight(1f)) {
+                Text("自动代扣", fontSize = 16.sp, fontWeight = FontWeight.SemiBold,
+                    color = AppColors.TextPrimary)
+                Spacer(Modifier.height(4.dp))
+                Text("开阀时自动补扣上一笔未结清订单",
+                    color = AppColors.TextSecondary, fontSize = 13.sp)
+            }
+            Spacer(Modifier.width(12.dp))
+            Switch(
+                checked = enabled,
+                enabled = owner.isNotEmpty(),
+                onCheckedChange = {
+                    PrefsHelper.setAutoDeductEnabled(owner, it)
+                    enabled = it
+                },
+                colors = SwitchDefaults.colors(checkedTrackColor = AppColors.Accent)
+            )
+        }
+    }
+}
+
 /** 进入系统设置前刷新渠道名称，保留已有渠道上的用户选择。 */
 internal fun openNotificationSettings(context: android.content.Context) {
     Notifier.ensureChannels(context)

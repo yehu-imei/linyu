@@ -119,14 +119,9 @@ class ParityPrefsTest {
     }
 
     @Test fun `bundled plugin can stay removed and reinstall from its local manifest`() {
-        val catalog = PluginRepository.parseCatalog(File("src/main/assets/linyu_bundled_plugins.json").readBytes())
-        val catalogField = PluginRepository.javaClass.getDeclaredField("bundledCatalog").apply { isAccessible = true }
-        val previousCatalog = catalogField.get(PluginRepository)
-        catalogField.set(PluginRepository, catalog)
-        try {
-            val nearby = catalog.single { it.manifest.id == InstalledPlugins.NEARBY }.manifest
-            assertEquals(5, InstalledPlugins.all.size)
-            assertFalse(InstalledPlugins.isInstalled(InstalledPlugins.ROOM_BINDING))
+        withBundledCatalog {
+            val nearby = InstalledPlugins.all.single { it.id == InstalledPlugins.NEARBY }
+            assertEquals(6, InstalledPlugins.all.size)
             assertTrue(InstalledPlugins.uninstall(nearby.id))
             assertFalse(InstalledPlugins.isInstalled(nearby.id))
             PrefsHelper.clear()
@@ -134,8 +129,101 @@ class ParityPrefsTest {
             assertTrue(InstalledPlugins.install(nearby))
             assertTrue(InstalledPlugins.isInstalled(nearby.id))
             assertFalse(InstalledPlugins.install(nearby))
+        }
+    }
+
+    @Test fun `bundled room binding keeps legacy room and respects recorded deletion`() {
+        withBundledCatalog {
+            val room = InstalledPlugins.all.single { it.id == InstalledPlugins.ROOM_BINDING }
+            assertEquals("1.0.0", room.version)
+            assertEquals(1, room.versionEpoch)
+            assertEquals("", RoomBindingPlugin.effectiveRoom)
+            assertNull(PrefsHelper.roomBindingManifest)
+
+            PrefsHelper.boundRoom = "已有寝室"
+            assertEquals("已有寝室", RoomBindingPlugin.effectiveRoom)
+            assertTrue(InstalledPlugins.uninstall(room.id))
+            assertEquals("", PrefsHelper.roomBindingManifest)
+            assertEquals("", PrefsHelper.boundRoom)
+            PrefsHelper.clear()
+            assertFalse(InstalledPlugins.isInstalled(room.id))
+            assertTrue(InstalledPlugins.install(room))
+            assertEquals(room, InstalledPlugins.all.single { it.id == room.id })
+            assertEquals("", RoomBindingPlugin.effectiveRoom)
+        }
+    }
+
+    @Test fun `auto deduct is optional and reinstall does not restore debit consent`() {
+        withBundledCatalog {
+            val plugin = PluginRepository.bundledCatalog.single { it.manifest.id == InstalledPlugins.AUTO_DEDUCT }.manifest
+            val ownerA = "userA:project:account"
+            val ownerB = "userB:project:account"
+            assertFalse(InstalledPlugins.isInstalled(plugin.id))
+            assertTrue(InstalledPlugins.install(plugin))
+            assertFalse(PrefsHelper.isAutoDeductEnabled(ownerA))
+            PrefsHelper.setAutoDeductEnabled(ownerA, true)
+            PrefsHelper.setAutoDeductEnabled(ownerB, true)
+            assertTrue(PrefsHelper.isAutoDeductEnabled(ownerA))
+            assertTrue(PrefsHelper.isAutoDeductEnabled(ownerB))
+            PrefsHelper.setAutoDeductEnabled(ownerA, false)
+            assertFalse(PrefsHelper.isAutoDeductEnabled(ownerA))
+            assertTrue(PrefsHelper.isAutoDeductEnabled(ownerB))
+
+            assertTrue(InstalledPlugins.uninstall(plugin.id))
+            assertTrue(InstalledPlugins.install(plugin))
+            assertFalse(PrefsHelper.isAutoDeductEnabled(ownerA))
+            assertFalse(PrefsHelper.isAutoDeductEnabled(ownerB))
+        }
+    }
+
+    @Test fun `ble occupied override is optional and follows install state`() {
+        withBundledCatalog {
+            val plugin = PluginRepository.bundledCatalog
+                .single { it.manifest.id == InstalledPlugins.BLE_IGNORE_OCCUPIED }.manifest
+            assertFalse(InstalledPlugins.isInstalled(plugin.id))
+            assertTrue(InstalledPlugins.install(plugin))
+            assertTrue(InstalledPlugins.isInstalled(plugin.id))
+            assertTrue(InstalledPlugins.uninstall(plugin.id))
+            assertFalse(InstalledPlugins.isInstalled(plugin.id))
+        }
+    }
+
+    @Test fun `automatic debit can claim a closed order only once and isolates accounts`() {
+        val ownerA = "userA:project:account"
+        val ownerB = "userB:project:account"
+        // 验证旧单槽键可平滑迁移，且新账号记录不会覆盖旧账号
+        values["autoDeductOwner"] = ownerA
+        assertTrue(PrefsHelper.isAutoDeductEnabled(ownerA))
+        assertFalse(PrefsHelper.isAutoDeductEnabled(ownerB))
+
+        PrefsHelper.rememberAutoDeductOrder(ownerA, "order-a")
+        PrefsHelper.rememberAutoDeductOrder(ownerB, "order-b")
+        val prevA = requireNotNull(PrefsHelper.lastAutoDeductOrder(ownerA))
+        val prevB = requireNotNull(PrefsHelper.lastAutoDeductOrder(ownerB))
+        assertEquals("order-a", prevA.orderNo)
+        assertEquals("order-b", prevB.orderNo)
+
+        assertFalse(PrefsHelper.claimAutoDeductOrder(prevB))
+        assertTrue(PrefsHelper.claimAutoDeductOrder(prevA))
+        PrefsHelper.rememberAutoDeductOrder(ownerA, "order-a")
+        assertTrue(requireNotNull(PrefsHelper.lastAutoDeductOrder(ownerA)).attempted)
+        assertFalse(PrefsHelper.claimAutoDeductOrder(prevA))
+        assertEquals("order-b", requireNotNull(PrefsHelper.lastAutoDeductOrder(ownerB)).orderNo)
+
+        PrefsHelper.clearAutoDeductOrder(ownerA, "order-a")
+        assertNull(PrefsHelper.lastAutoDeductOrder(ownerA))
+        assertNotNull(PrefsHelper.lastAutoDeductOrder(ownerB))
+    }
+
+    private fun withBundledCatalog(check: () -> Unit) {
+        val catalog = PluginRepository.parseCatalog(File("src/main/assets/linyu_bundled_plugins.json").readBytes())
+        val field = PluginRepository.javaClass.getDeclaredField("bundledCatalog").apply { isAccessible = true }
+        val previous = field.get(PluginRepository)
+        field.set(PluginRepository, catalog)
+        try {
+            check()
         } finally {
-            catalogField.set(PluginRepository, previousCatalog)
+            field.set(PluginRepository, previous)
         }
     }
 

@@ -72,7 +72,13 @@ fun WalletScreen(viewModel: MainViewModel) {
     var showEditDialog by remember { mutableStateOf(false) }
     var editAccount by remember { mutableStateOf<ProjectAuthContext?>(null) }
     var editValue by remember { mutableStateOf("") }
-    var showWalletBalance by rememberSaveable { mutableStateOf(false) }
+    // 默认显示「这一侧确实有余额」的账户：没开一卡通的学校（校园卡接口回
+    // 「无效支付配置」）进来就直接看趣智校园余额，不用先看一个空的「一卡通余额」。
+    // 用户手动切换过就以用户为准，避免余额刷新时视图又跳回去。
+    var pickedWalletBalance by rememberSaveable { mutableStateOf(false) }
+    var walletBalancePicked by rememberSaveable { mutableStateOf(false) }
+    val showWalletBalance = if (walletBalancePicked) pickedWalletBalance
+        else viewModel.campusBalance == null && viewModel.walletBalance != null
 
     // 消费趋势开关：进页面时读一次。设置页改完切回来，本页会被重建（AnimatedContent），
     // remember 重新初始化，读到最新值——和通知开关（NotifyCard）同一套模型。
@@ -120,7 +126,10 @@ fun WalletScreen(viewModel: MainViewModel) {
                         indication = null,
                         role = Role.Button,
                         onClickLabel = if (showWalletBalance) "查看一卡通余额" else "查看趣智校园余额"
-                    ) { showWalletBalance = !showWalletBalance }
+                    ) {
+                        pickedWalletBalance = !showWalletBalance
+                        walletBalancePicked = true
+                    }
                     .padding(end = 8.dp),
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalAlignment = Alignment.CenterVertically
@@ -146,7 +155,7 @@ fun WalletScreen(viewModel: MainViewModel) {
                         // ⚠️ 用 Text + clickable 而不是 TextButton：TextButton 自带
                         // 48dp 最小高度，会把这一行顶高、下面的余额数字跟着往下掉。
                         if (showWalletBalance) {
-                            AlipayRechargeButton(viewModel)
+                            RechargeButton(viewModel)
                         } else if (canEstimate) {
                             Text(
                                 "手动填写", color = AppColors.Accent, fontSize = 13.sp,
@@ -325,13 +334,18 @@ fun WalletScreen(viewModel: MainViewModel) {
     }
 }
 
+// 只保留小程序 AppID 和官方开放明文拉起的首页路径。
+private const val QZXY_WECHAT_RECHARGE =
+    "weixin://dl/business/?appid=wx2ded7c2a06ef15ea&path=pages/index/index"
+
 // 只保留小程序 ID 和充值页路由。分享链接可能携带分享者的会话信息。
 private const val QZXY_ALIPAY_RECHARGE =
     "alipays://platformapi/startapp?appId=2018090661238647&page=pages%2Frecharge%2Frecharge"
 
 @Composable
-private fun AlipayRechargeButton(viewModel: MainViewModel) {
+private fun RechargeButton(viewModel: MainViewModel) {
     val context = LocalContext.current
+    var showChooser by remember { mutableStateOf(false) }
     var refreshOnReturn by rememberSaveable { mutableStateOf(false) }
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
         if (refreshOnReturn) {
@@ -341,24 +355,90 @@ private fun AlipayRechargeButton(viewModel: MainViewModel) {
         }
     }
 
+    fun launchMiniProgram(url: String, pkg: String, fallbackToast: String) {
+        val targeted = Intent(Intent.ACTION_VIEW, Uri.parse(url)).setPackage(pkg)
+        val opened = runCatching { context.startActivity(targeted) }.isSuccess ||
+            runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) }.isSuccess
+        if (opened) refreshOnReturn = true
+        else viewModel.toastMessage = fallbackToast
+    }
+
     Row(
         modifier = Modifier
             .clip(CircleShape)
             .background(AppColors.Accent.copy(alpha = 0.10f))
-            .clickable(role = Role.Button) {
-                val intent = Intent(Intent.ACTION_VIEW, Uri.parse(QZXY_ALIPAY_RECHARGE))
-                    .setPackage("com.eg.android.AlipayGphone")
-                val opened = runCatching { context.startActivity(intent) }.isSuccess
-                if (opened) refreshOnReturn = true
-                else viewModel.toastMessage = "无法打开小程序，请在支付宝搜索「趣智校园」"
-            }
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                role = Role.Button
+            ) { showChooser = true }
             .padding(start = 8.dp, end = 5.dp),
         horizontalArrangement = Arrangement.spacedBy(2.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        Text("支付宝充值", color = AppColors.Accent, fontSize = 13.sp,
+        Text("小程序充值", color = AppColors.Accent, fontSize = 13.sp,
             fontWeight = FontWeight.SemiBold, maxLines = 1, softWrap = false)
         Icon(painterResource(R.drawable.ic_widget_chevron), null, Modifier.size(14.dp), tint = AppColors.Accent)
+    }
+
+    if (showChooser) {
+        ScreenCenteredAlertDialog(
+            onDismissRequest = { showChooser = false },
+            title = { Text("选择充值方式", fontWeight = FontWeight.Bold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text("请选择充值渠道（跳转官方小程序）", color = AppColors.TextSecondary, fontSize = 13.sp)
+                    RechargeOptionCard(
+                        title = "微信小程序充值",
+                        subtitle = "跳转「趣智校园」微信小程序首页",
+                        onClick = {
+                            showChooser = false
+                            launchMiniProgram(
+                                QZXY_WECHAT_RECHARGE,
+                                "com.tencent.mm",
+                                "无法打开小程序，请在微信搜索「趣智校园」"
+                            )
+                        }
+                    )
+                    RechargeOptionCard(
+                        title = "支付宝小程序充值",
+                        subtitle = "跳转「趣智校园」支付宝小程序",
+                        onClick = {
+                            showChooser = false
+                            launchMiniProgram(
+                                QZXY_ALIPAY_RECHARGE,
+                                "com.eg.android.AlipayGphone",
+                                "无法打开小程序，请在支付宝搜索「趣智校园」"
+                            )
+                        }
+                    )
+                }
+            },
+            confirmButton = {}
+        )
+    }
+}
+
+@Composable
+private fun RechargeOptionCard(title: String, subtitle: String, onClick: () -> Unit) {
+    Surface(
+        onClick = onClick,
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(14.dp),
+        color = AppColors.Background.copy(alpha = 0.75f),
+        border = BorderStroke(0.8.dp, AppColors.Border)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(title, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = AppColors.TextPrimary)
+                Text(subtitle, fontSize = 12.sp, color = AppColors.TextSecondary)
+            }
+            Icon(painterResource(R.drawable.ic_widget_chevron), null, Modifier.size(16.dp), tint = AppColors.TextSecondary)
+        }
     }
 }
 

@@ -130,6 +130,21 @@ class WidgetBleService : Service() {
             return
         }
 
+        val preCheck = try {
+            com.hualala.linyu.data.AutoDeductCoordinator.runBeforeOpen(device, snCode)
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            com.hualala.linyu.data.AutoDeductCoordinator.PreOpenCheck.Proceed()
+        }
+        if (NetworkModule.session().loginCode != auth.loginCode || !target.canStart()) return
+        if (preCheck is com.hualala.linyu.data.AutoDeductCoordinator.PreOpenCheck.Blocked) {
+            AppLogger.w("小组件蓝牙开阀前自动代扣未通过 ($snCode)：${preCheck.message}")
+            WidgetBridge.markNotice(com.hualala.linyu.widget.WidgetRenderer.DisabledReason.FAILED)
+            Notifier.showOpenFailed(this, name, preCheck.message)
+            return
+        }
+
         // 蓝牙通道互斥：App 可能正在操作同一台设备（两边同时 connectGatt 会互抢连接）
         if (!BleArbiter.begin(snCode, "widget")) {
             Notifier.showOpenFailed(this, name, "该设备正在处理其他蓝牙操作，请稍候再试")
@@ -149,6 +164,7 @@ class WidgetBleService : Service() {
         if (NetworkModule.session().loginCode != auth.loginCode || PrefsHelper.loginCode != auth.loginCode) return
         when (outcome) {
             is BleShowerController.OpenOutcome.Opened -> {
+                PrefsHelper.clearOccupied()
                 PrefsHelper.bleSessionJson = gson.toJson(outcome.session)
                 PrefsHelper.markBleDevice(snCode)
                 if (PrefsHelper.lastDeviceSnCode == snCode) PrefsHelper.lastDeviceMac = mac
@@ -157,6 +173,7 @@ class WidgetBleService : Service() {
                 ShowerWatchService.start(this, snCode)
             }
             is BleShowerController.OpenOutcome.Resumed -> {
+                PrefsHelper.clearOccupied()
                 PrefsHelper.bleSessionJson = gson.toJson(outcome.session)
                 PrefsHelper.markBleDevice(snCode)
                 AppLogger.i("小组件蓝牙恢复用水 $snCode")
@@ -169,6 +186,12 @@ class WidgetBleService : Service() {
             is BleShowerController.OpenOutcome.NotBleDevice -> {
                 PrefsHelper.unmarkBleDevice(snCode)
                 Notifier.showOpenFailed(this, name, "这台设备不支持蓝牙控制")
+            }
+            is BleShowerController.OpenOutcome.Occupied -> {
+                val alreadyOccupied = PrefsHelper.occupiedSnCode == snCode
+                PrefsHelper.occupiedSnCode = snCode
+                WidgetBridge.markNotice(com.hualala.linyu.widget.WidgetRenderer.DisabledReason.IN_USE_BY_OTHERS)
+                Notifier.showOccupied(this, name, alert = !alreadyOccupied)
             }
             is BleShowerController.OpenOutcome.Failed ->
                 Notifier.showOpenFailed(this, name, outcome.message)

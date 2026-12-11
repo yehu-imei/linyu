@@ -92,6 +92,7 @@ class MainActivity : ComponentActivity() {
         AppLogger.init(this)
         AppLogger.installCrashHandler(this)
         BackgroundState.refresh() // 恢复自定义背景配置（与深浅模式无关）
+        BackgroundManager.preloadEnabledAsync(this)
 
         val initialThemeMode = try {
             ThemeMode.valueOf(PrefsHelper.themeMode)
@@ -160,12 +161,16 @@ class MainActivity : ComponentActivity() {
                     val observer = LifecycleEventObserver { _, event ->
                         when (event) {
                             Lifecycle.Event.ON_RESUME -> {
-                                if (isLoggedIn) mainViewModel.startKickWatch()
+                                if (isLoggedIn) {
+                                    mainViewModel.startKickWatch()
+                                    mainViewModel.onAppForegrounded()
+                                }
                                 // 对齐一次洗澡状态：期间可能已经在后台被关掉了
                                 // （服务检测到 / 通知栏按钮），而界面还停在洗澡页
                                 mainViewModel.reconcileShowerOnResume()
                             }
                             Lifecycle.Event.ON_PAUSE -> mainViewModel.stopKickWatch()
+                            Lifecycle.Event.ON_STOP -> mainViewModel.onAppBackgrounded()
                             else -> {}
                         }
                     }

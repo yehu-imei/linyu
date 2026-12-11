@@ -66,6 +66,10 @@ import com.hualala.linyu.utils.PrefsHelper
 import com.hualala.linyu.utils.ScanPermission
 import com.hualala.linyu.utils.MoneyFormat
 
+private val HomeTopSpace = 8.dp
+private val HomeItemSpacing = 16.dp
+private val HomeTitleRowHeight = 40.dp
+
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterialApi::class)
 @Composable
 fun MainScreen(
@@ -76,7 +80,6 @@ fun MainScreen(
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    var visible by remember { mutableStateOf(false) }
     BackHandler(enabled = editMode && !viewModel.isShowering) { onEditModeChange(false) }
     val layout = viewModel.homeDeviceLayout
     val installedPlugins = installedPluginIds()
@@ -129,10 +132,12 @@ fun MainScreen(
         // 弹窗会退化成只有「知道了」——正好把这个功能的主要场景漏掉
         viewModel.loadUnpaidBills()
         viewModel.initManagers(context)
-        // 已授权就静默开始扫描（老用户无感知）；没授权不再自动弹窗，
-        // 改由界面上的「开启扫描」按钮触发，避免登录完突然被要定位权限
-        if (allowDiscovery && ScanPermission.granted(context)) viewModel.startScan()
-        visible = true
+    }
+
+    LaunchedEffect(allowDiscovery, hasScanPerm) {
+        // 已授权且本轮会话尚未完成过扫描时静默开始首轮扫描；切页回来直接复用已有附近设备列表，
+        // 避免每次切回首页都清空列表重扫。手动刷新与下拉刷新仍走 startScan()。
+        viewModel.startInitialScanIfNeeded(allowDiscovery && ScanPermission.granted(context))
     }
 
     var pullRefreshing by remember { mutableStateOf(false) }
@@ -150,16 +155,21 @@ fun MainScreen(
         }
     )
 
-    // 按寝室筛选设备：用 remember 缓存，仅当设备列表或绑定寝室变化时才重新过滤
-    val filteredDevices = remember(
-        viewModel.nearbyDevices.toList(),
-        // ⚠️ 用 ViewModel 里的状态，不是 PrefsHelper.boundRoom。
-        // 读 pref 不会触发重组，取消绑定后列表不会立刻更新（要等下一次扫描）。
-        viewModel.boundRoom
-    ) {
-        viewModel.nearbyDevices.filter {
-            val n = it.deviceInfo?.deviceName ?: it.name
-            viewModel.matchesBoundRoom(n)
+    // 按寝室筛选设备：用 derivedStateOf 收敛派生列表，仅当设备快照或绑定寝室变化时才重算，
+    // 避免 Toast、弹窗、余额刷新等无关状态重组时每次执行 nearbyDevices.toList() 分配与正则匹配
+    val allNearbyDevices by remember {
+        derivedStateOf { viewModel.nearbyDevices.toList() }
+    }
+    val filteredDevices by remember {
+        derivedStateOf {
+            // ⚠️ 用 ViewModel 里的状态，不是 PrefsHelper.boundRoom。
+            // 读 pref 不会触发重组，取消绑定后列表不会立刻更新（要等下一次扫描）。
+            val room = viewModel.boundRoom
+            if (room.isBlank()) viewModel.nearbyDevices.toList()
+            else viewModel.nearbyDevices.filter {
+                val n = it.deviceInfo?.deviceName ?: it.name
+                DeviceInfo.inSameRoom(room, n)
+            }
         }
     }
 
@@ -181,22 +191,22 @@ fun MainScreen(
         else null
     }
 
-    AnimatedVisibility(visible = visible, enter = fadeIn(), exit = fadeOut()) {
-        Scaffold(
-            // 背景应用到「主页」时透明，让最底层的背景图透出来
-            containerColor = if (InstalledPlugins.BACKGROUND in installedPlugins &&
-                BackgroundState.config(BackgroundManager.SCOPE_HOME).enabled) Color.Transparent else AppColors.Background
-        ) { padding ->
+    Scaffold(
+        // 背景应用到「主页」时透明，让最底层的背景图透出来
+        containerColor = if (InstalledPlugins.BACKGROUND in installedPlugins &&
+            BackgroundState.config(BackgroundManager.SCOPE_HOME).enabled) Color.Transparent else AppColors.Background
+    ) { padding ->
             if (viewModel.isShowering) {
                 ShowerScreen(
                     emoji = viewModel.selectedDevice?.typeEmoji ?: "🚿",
                     statusText = viewModel.selectedDevice?.statusText ?: "正在沐浴中",
                     location = viewModel.selectedDevice?.locationOnly ?: "",
                     remaining = viewModel.showerRemaining,
-                    elapsedSec = viewModel.showerElapsedSec,
+                    elapsedSecProvider = { viewModel.showerElapsedSec },
                     isUsing = viewModel.isShowerDeviceActive,
-                    autoDisConSec = viewModel.autoDisConSec,
+                    autoDisConSecProvider = { viewModel.autoDisConSec },
                     isStopping = viewModel.isStopping,
+                    titleCenterY = padding.calculateTopPadding() + HomeTopSpace + HomeItemSpacing + HomeTitleRowHeight / 2,
                     onStopClick = { viewModel.stopShower() },
                     onMinimizeClick = { viewModel.minimizeShower() }
                 )
@@ -204,13 +214,14 @@ fun MainScreen(
                 Box(modifier = Modifier.padding(padding).fillMaxSize()) {
                     LazyColumn(
                         modifier = Modifier.fillMaxSize().pullRefresh(pullState).padding(horizontal = 20.dp),
-                        verticalArrangement = Arrangement.spacedBy(16.dp)
+                        verticalArrangement = Arrangement.spacedBy(HomeItemSpacing)
                     ) {
-                        item { Spacer(Modifier.height(8.dp)) }
+                        item { Spacer(Modifier.height(HomeTopSpace)) }
 
                         item {
                             Column(Modifier.fillMaxWidth()) {
-                                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                                Row(Modifier.fillMaxWidth().heightIn(min = HomeTitleRowHeight),
+                                    verticalAlignment = Alignment.CenterVertically) {
                                     Text("淋浴", modifier = Modifier.weight(1f).reportToastPageTitleCenter(),
                                         fontSize = 30.sp, fontWeight = FontWeight.Bold, color = AppColors.TextPrimary,
                                         maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -295,7 +306,7 @@ fun MainScreen(
                                 HomeDeviceSection.FAVORITES -> favoriteDeviceItems(viewModel, editMode, sectionVisible)
                                 HomeDeviceSection.NEARBY -> nearbyDeviceItems(
                                     viewModel = viewModel,
-                                    devices = if (editMode) viewModel.nearbyDevices.toList() else filteredDevices,
+                                    devices = if (editMode) allNearbyDevices else filteredDevices,
                                     editing = editMode,
                                     visible = sectionVisible,
                                     hasScanPerm = hasScanPerm,
@@ -317,7 +328,6 @@ fun MainScreen(
                 }
             }
         }
-    }
 
     if (viewModel.showDeviceDetail) {
         viewModel.selectedDevice?.let { device ->
@@ -330,6 +340,20 @@ fun MainScreen(
                     if (active) viewModel.restoreShowerScreen(phone, restoreTarget)
                     else viewModel.startShower(phone)
                 },
+                // 蓝牙表在部分项目拿不到订单号，恢复用水会被挡在用水页之外；
+                // 允许从首页直接把阀关掉，避免用户被卡在「进不去也停不了」。
+                onStop = if (active && viewModel.isOwner &&
+                    (device.needsBluetoothControl || PrefsHelper.isBleDevice(device.snCode))
+                ) {
+                    { viewModel.stopDeviceFromHome(device.snCode, true) }
+                } else null,
+                // 「结束并开始」仅对蓝牙表开放，绝不触碰 4G 云端表。
+                onForceStart = if (InstalledPlugins.isInstalled(InstalledPlugins.BLE_IGNORE_OCCUPIED) &&
+                    (device.needsBluetoothControl || PrefsHelper.isBleDevice(device.snCode)) &&
+                    active && !viewModel.isOwner
+                ) {
+                    { viewModel.startShower(phone, forceReplace = true) }
+                } else null,
                 isFavorite = favorite != null,
                 onFavorite = {
                     if (favorite != null) viewModel.removeFavorite(favorite.key)
@@ -483,6 +507,34 @@ fun MainScreen(
             },
             dismissButton = {
                 TextButton(onClick = { viewModel.dismissBleRetry() }) { Text("取消") }
+            }
+        )
+    }
+
+    // 蓝牙连接实测设备处于非空闲占用态，且已安装「忽略蓝牙占用」插件：直接弹二次确认，一键走强制换单
+    viewModel.forceReplaceDevice?.let {
+        ScreenCenteredAlertDialog(
+            onDismissRequest = { viewModel.dismissForceReplace() },
+            title = { Text("结束当前用水并重新开启？", fontWeight = FontWeight.Bold) },
+            text = {
+                Text(
+                    "检测到该蓝牙水表当前未结束（例如前一位用完未关水，或设备有遗留记录）。" +
+                        "继续将通过蓝牙关闭阀门、清理设备上一笔记录后开始你的用水；若现场确实有人正在用水，对方出水会被立即中断。" +
+                        "请确认现场无人使用后再继续。",
+                    color = AppColors.TextSecondary,
+                    lineHeight = 20.sp
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = { viewModel.confirmForceReplace(phone) },
+                    colors = ButtonDefaults.buttonColors(containerColor = AppColors.Warning)
+                ) {
+                    Text("结束并开始")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { viewModel.dismissForceReplace() }) { Text("取消") }
             }
         )
     }
@@ -759,6 +811,7 @@ private fun HomeDeviceCard(
                     fontSize = 12.sp
                 )
             }
+            Spacer(Modifier.width(8.dp))
             actions()
         }
     }
@@ -897,13 +950,23 @@ private fun DeviceCard(
             }
             Spacer(Modifier.width(14.dp))
             Column(Modifier.weight(1f)) {
-                Text(device.displayName, fontWeight = FontWeight.SemiBold,
-                    color = AppColors.TextPrimary)
+                TailEllipsisText(
+                    text = device.displayName,
+                    modifier = Modifier.fillMaxWidth(),
+                    fontWeight = FontWeight.SemiBold,
+                    color = AppColors.TextPrimary
+                )
                 Spacer(Modifier.height(6.dp))
-                Text(device.signalText, color = signalColor, fontSize = 13.sp)
+                Text(device.signalText, color = signalColor, fontSize = 13.sp, maxLines = 1)
                 Spacer(Modifier.height(2.dp))
-                Text(device.mac, color = AppColors.TextSecondary, fontSize = 12.sp)
+                TailEllipsisText(
+                    text = device.mac,
+                    modifier = Modifier.fillMaxWidth(),
+                    color = AppColors.TextSecondary,
+                    fontSize = 12.sp
+                )
             }
+            Spacer(Modifier.width(8.dp))
             actions()
         }
     }

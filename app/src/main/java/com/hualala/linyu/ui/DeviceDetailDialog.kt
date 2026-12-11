@@ -4,6 +4,10 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -21,10 +25,16 @@ fun DeviceDetailDialog(
     isOwner: Boolean = false,
     onDismiss: () -> Unit,
     onConfirm: () -> Unit,
+    /** 首页直接结束用水；仅蓝牙表、且订单归属当前账号时传入。 */
+    onStop: (() -> Unit)? = null,
+    /** 「结束并开始」：设备正被别人使用时强制换单；仅「忽略蓝牙占用」插件开启时传入。 */
+    onForceStart: (() -> Unit)? = null,
     isFavorite: Boolean = false,
     onFavorite: (() -> Unit)? = null
 ) {
     if (device == null) return
+
+    var confirmForceStart by remember { mutableStateOf(false) }
 
     val emoji = device.typeEmoji
     val type = when {
@@ -94,9 +104,48 @@ fun DeviceDetailDialog(
             }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) { Text("取消") }
+            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                if (onForceStart != null) {
+                    TextButton(onClick = { confirmForceStart = true }) {
+                        Text("结束并开始", color = AppColors.Accent, fontWeight = FontWeight.Medium)
+                    }
+                }
+                // 蓝牙表：允许从首页直接关阀，不必先进用水页——部分项目拿不到订单号，
+                // 恢复流程会被挡住，这个按钮是那条路上唯一的出口。
+                if (onStop != null && isActive && isOwner) {
+                    TextButton(onClick = { onStop(); onDismiss() }) {
+                        Text("结束用水", color = AppColors.Warning, fontWeight = FontWeight.Medium)
+                    }
+                }
+                TextButton(onClick = onDismiss) { Text("取消") }
+            }
         }
     )
+
+    // 「结束并开始」会先通过蓝牙关闭当前阀门，必须二次确认——点错了会把正在用水的人直接停掉，
+    // 没有撤销入口；设备上的消费记录不会由本机代为结算，而是在后续连接时补结算。
+    if (confirmForceStart) {
+        AlertDialog(
+            onDismissRequest = { confirmForceStart = false },
+            title = { Text("结束当前用水并重新开启？") },
+            text = {
+                Text(
+                    "这会立即通过蓝牙关闭该设备阀门，确认回到空闲后开始你的计费。" +
+                        "若现场确实有人正在用水，对方出水会被直接中断。请确认现场无人使用后再继续。"
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmForceStart = false
+                    onForceStart?.invoke()
+                    onDismiss()
+                }) { Text("结束并开始", color = AppColors.Warning, fontWeight = FontWeight.Medium) }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmForceStart = false }) { Text("取消") }
+            }
+        )
+    }
 }
 
 @Composable

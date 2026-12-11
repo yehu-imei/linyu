@@ -3,10 +3,10 @@
 [![Platform](https://img.shields.io/badge/Platform-Android-green.svg)](https://developer.android.com)
 [![Language](https://img.shields.io/badge/Language-Kotlin-blue.svg)](https://kotlinlang.org)
 [![UI](https://img.shields.io/badge/UI-Jetpack%20Compose-purple.svg)](https://developer.android.com/jetpack/compose)
-[![Version](https://img.shields.io/badge/Version-v3.2.0-orange.svg)](https://github.com/yehu-imei/linyu/releases/latest)
+[![Version](https://img.shields.io/badge/Version-v3.2.1-orange.svg)](https://github.com/yehu-imei/linyu/releases/latest)
 [![License](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-**⬇️ [下载 linyu-v3.2.0](https://github.com/yehu-imei/linyu/releases/tag/v3.2.0)**
+**⬇️ [下载 linyu-v3.2.1](https://github.com/yehu-imei/linyu/releases/tag/v3.2.1)**
 
 > Android 支持 Android 8.0+、arm64-v8a；iOS 主应用需 iOS 16+，桌面小组件需 iOS 17+
 >
@@ -14,7 +14,7 @@
 
 趣智校园第三方 Android 客户端，用于控制校园热水器。相比官方 App，提供更简洁的界面和更流畅的操作体验
 
-iOS 独立客户端：[GitHub 仓库](https://github.com/yehu-imei/linyu-ios) · [Gitee 镜像](https://gitee.com/yehu-imei/linyu-ios) · [IPA 发行](https://github.com/yehu-imei/linyu-ios/releases/tag/v3.2.0)
+iOS 独立客户端：[GitHub 仓库](https://github.com/yehu-imei/linyu-ios) · [Gitee 镜像](https://gitee.com/yehu-imei/linyu-ios) · [IPA 发行](https://github.com/yehu-imei/linyu-ios/releases/tag/v3.2.1)
 
 iOS 包需自签安装，详见 [安装教程](https://github.com/yehu-imei/Guides/blob/main/Tutorial/.ipa%E7%9A%84%E5%AE%89%E8%A3%85.md)，使用桌面小组件时须独立安装 App，并保留小组件扩展和共享权限
 
@@ -53,7 +53,7 @@ iOS 包需自签安装，详见 [安装教程](https://github.com/yehu-imei/Guid
 - 🔌 **蓝牙水表直连** — 兼容的蓝牙表支持由手机开阀、关阀和结算。可恢复已确认的订单，遗留数据在复核后补结算
 - 🎨 **统一的设备图标** — 热水器 / 洗手台用单色图标，不再受各厂商 emoji 字形影响
 - 📷 **扫码绑定** — 通过 CameraX 和 ZXing 识别设备二维码，支持相册选图和手电筒。识别后打开设备详情
-- 🏠 **绑定寝室** — 安装插件后可从「选择附近」选寝室，首页和桌面小组件按寝室筛选设备
+- 🏠 **绑定寝室** — 默认内置，可从「选择附近」选寝室，首页和桌面小组件按寝室筛选设备
 - 🚿 **一键洗澡** — 选择设备即可开始，支持停止和恢复。云端开关水均复核设备状态，未确认时有提示
 - ⭐ **常用设备** — 从上次使用、附近设备或设备详情收藏，常用设备可在首页排序
 - ⏳ **自动关停倒计时** — 显示闲置自动关闭倒计时，关闭时弹出确认框
@@ -62,10 +62,10 @@ iOS 包需自签安装，详见 [安装教程](https://github.com/yehu-imei/Guid
   - 在「设置 → 开关管理 → 通知」开关提醒，点说明进入系统通知设置。系统未授权时会在说明行提示
 - 💰 **消费结算** — 关阀后按订单查询金额，确认后在结束通知显示消费与用水时长。金额未确认时保留待对账记录
 - 🚰 **饮水机支持** — 自动识别直饮水机，按设备所属的已关联项目开关水、结算和查看消费
-- 🧩 **桌面小组件** — 1x1 / 2x2 / 2x4 三种尺寸，桌面直接启停热水；深色液态玻璃卡片，布局随尺寸自适应
-  - **1x1 是一个按钮**：一格大小，点一下开/关；顶部小字标「空闲 / 使用中 / 占用中」，操作中显示转圈
+- 🧩 **桌面小组件与控制中心** — 1x1 / 2x2 / 2x4 三种桌面尺寸 + 系统控制中心（快捷设置）磁贴，无需进 App 即可启停热水
+  - **控制中心磁贴 & 1x1 按钮**：下拉控制中心或点桌面 1x1 一键开/关上次使用的设备（锁屏开水需先解锁防误触；多台同时用水时引导回 App 选择）
   - 2x4 带侧边导航，可切换「设备控制 / 附近设备 / 账单」。卸载附近设备插件后隐藏对应页
-  - 操作状态在桌面上**全局同步**：点任一个组件，所有淋浴组件同时显示「正在开启…」并转圈
+  - 操作状态**全局同步**：点任一小组件或控制中心磁贴，桌面组件与磁贴同时同步「正在开启… / 使用中」状态
   - 点「上次消费」卡片进 App 账单页；使用中点计时卡片直接关阀
   - 附近设备「选用」直接在桌面切换控制设备，不用打开 App
 
@@ -94,7 +94,7 @@ iOS 包需自签安装，详见 [安装教程](https://github.com/yehu-imei/Guid
 
 ### 🔧 其他
 
-- 🧩 **插件管理** — 可在线安装、更新、排序和删除，也可导入本地插件清单。详见 [安卓功能管理](docs/ANDROID_FEATURE_MANAGEMENT.md)
+- 🧩 **插件管理** — 默认位于「开关管理」下方，可在线安装、更新、排序和删除，也可导入本地插件清单。详见 [安卓功能管理](docs/ANDROID_FEATURE_MANAGEMENT.md)
 - 📜 **运行日志** — 记录运行和异常信息，对手机号及常见凭证字段脱敏，可一键分享导出
 - 🔄 **应用内更新** — 自动比对 GitHub Release，更新日志读取独立的 [精简文档](docs/APP_CHANGELOG.md)，并可直接在应用内下载安装
   - **下载默认走 Gitee 镜像**，更新卡片里可切回 GitHub

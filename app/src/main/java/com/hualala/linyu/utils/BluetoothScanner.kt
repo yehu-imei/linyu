@@ -25,7 +25,8 @@ class BluetoothScanner(
 ) {
     private val bluetoothManager = context.getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
     private val adapter: BluetoothAdapter? = bluetoothManager.adapter
-    private val scanner = adapter?.bluetoothLeScanner
+    // 动态获取：打开 App 时若蓝牙尚未开启，后续打开蓝牙后仍可正常获取扫描器
+    private val scanner get() = adapter?.bluetoothLeScanner
     private val handler = Handler(Looper.getMainLooper())
     private var isScanning = false
     private var callbackDelivered = false
@@ -41,7 +42,7 @@ class BluetoothScanner(
         @SuppressLint("MissingPermission")
         override fun onScanResult(callbackType: Int, result: ScanResult) {
             val device = result.device
-            val deviceName = device.name ?: return
+            val deviceName = result.scanRecord?.deviceName ?: device.name ?: return
             if (deviceName.contains("KLCXKJ-Water", ignoreCase = true)) {
                 onDeviceFound(
                     NearbyDevice(
@@ -54,6 +55,7 @@ class BluetoothScanner(
         }
 
         override fun onScanFailed(errorCode: Int) {
+            AppLogger.w("BLE 扫描失败 errorCode=$errorCode")
             isScanning = false
             timeoutRunnable?.let(handler::removeCallbacks)
             timeoutRunnable = null
@@ -64,7 +66,12 @@ class BluetoothScanner(
     /** 默认扫描时长。热水器广播间隔很短，5 秒足够扫全，再久只是让用户干等 */
     @SuppressLint("MissingPermission")
     fun startScan(timeoutMillis: Long = 5_000) {
-        if (isScanning || scanner == null) return
+        if (isScanning) return
+        val activeScanner = scanner ?: run {
+            callbackDelivered = false
+            complete(false)
+            return
+        }
 
         val settings = ScanSettings.Builder()
             .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
@@ -73,7 +80,7 @@ class BluetoothScanner(
         callbackDelivered = false
         isScanning = true
         // 硬件过滤器精确匹配可能漏掉设备，靠回调里的软件过滤兜底
-        scanner.startScan(null, settings, scanCallback)
+        activeScanner.startScan(null, settings, scanCallback)
 
         // 失败后若超时任务仍存活，上层会先收到失败、再把空列表当有效快照；
         // 保存同一个 Runnable 才能在失败或手动停止时精确撤销它。
