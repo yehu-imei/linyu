@@ -41,3 +41,11 @@ internal fun BaseResponse<OrderStatus>.orderPresence(snCode: String, orderNo: St
     if (orderNo.isNotBlank() && orderNo != active) return OrderPresence.Ended(replacingOrderOwner = true)
     return OrderPresence.Original(active)
 }
+
+/** `queryUsing` 因服务端缓存提前过期回空闲后，补发 `closeOrder` 若明确告知订单已收口，仍视为已结束。 */
+internal fun isAlreadyClosedCloseOrderMessage(message: String?): Boolean {
+    val text = message?.trim().orEmpty()
+    if (text.isEmpty()) return false
+    return listOf("已结束", "已关闭", "不存在", "已完成", "未在使用", "无订单", "已结算")
+        .any { text.contains(it) }
+}

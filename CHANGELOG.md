@@ -2,6 +2,19 @@
 
 ---
 
+## v3.2.2
+
+发布日期为 2026-12-15。Android 与 iOS 统一为 3.2.2（23）
+
+应用内简版见 [APP_CHANGELOG](docs/APP_CHANGELOG.md)
+
+### 修复与改进
+
+- **蓝牙水表开阀与结算兼容（#25 / #26 / #27）**：针对旧版蓝牙水表通道（`bluetooth/rateOrder`、`bluetooth/data`、`bluetooth/fail`）覆写请求参数 `phoneSystem=ios` 与 `version=6.5.34`（不改变原有业务签名字段及其他接口参数），恢复双端蓝牙开阀、关阀与结算
+- **4G 云端表假自动关闭与关阀失败修复（#24）**：部分 4G 水表连续用水 10~15 分钟后服务端 `queryUsing` 在线态可能提前过期返回空闲，后台监控与回前台对齐在确认 `consumeOrder/result` 仍处于「消费为 0 且预扣全额未结算」态时不再误判自动关闭；手动关阀在 `queryUsing` 返回空闲但本地仍持有原订单号时，仍按原订单号下发 `closeOrder` 确保真正停水与结算
+
+---
+
 ## v3.2.1
 
 发布日期为 2026-12-11。Android 与 iOS 统一为 3.2.1（22）

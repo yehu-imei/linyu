@@ -163,6 +163,32 @@ class ProjectAuthContextTest {
         } finally { client.dispatcher.executorService.shutdownNow(); client.connectionPool.evictAll() }
     }
 
+    @Test fun `BLE compat auth overrides phoneSystem and version without mutating base auth`() {
+        val base = foreign.fields()
+        val compat = bleCompatAuth(base)
+        assertEquals("ios", compat["phoneSystem"])
+        assertEquals("6.5.34", compat["version"])
+        assertEquals("android", base["phoneSystem"])
+        assertEquals("6.5.28", base["version"])
+
+        val api = service()
+        val calls = listOf(
+            api.bluetoothRateOrder("22", "AABBCCDDEEFF", "0000", "5", "2", "1", "abcd", "0", "test", compat),
+            api.bluetoothUploadData("1", "abcd", "80", "test", compat),
+            api.bluetoothFailOrder("20261111", "test", compat)
+        )
+        calls.forEach { call ->
+            val request = authenticateProjectRequest(call.request(), session)
+            assertEquals("3745", request.header("Config-Project"))
+            val body = request.body as FormBody
+            val fields = (0 until body.size).associate { body.name(it) to body.value(it) }
+            assertEquals("ios", fields["phoneSystem"])
+            assertEquals("6.5.34", fields["version"])
+            assertEquals("3745", fields["projectId"])
+            assertEquals("202", fields["accountId"])
+        }
+    }
+
     private fun form(fields: Map<String, String>) = FormBody.Builder().apply { fields.forEach { (k, v) -> add(k, v) } }.build()
     private fun service(client: OkHttpClient = OkHttpClient()): QzxyService = Retrofit.Builder()
         .baseUrl("https://example.invalid").client(client).build().create(QzxyService::class.java)

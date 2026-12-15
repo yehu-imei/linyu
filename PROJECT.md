@@ -8,7 +8,7 @@
 |---|---|
 | 应用名称 | 淋浴 |
 | 包名 | `com.hualala.linyu` |
-| 当前发行 | [v3.2.1](https://github.com/yehu-imei/linyu/releases/tag/v3.2.1)，构建 22 |
+| 当前发行 | [v3.2.2](https://github.com/yehu-imei/linyu/releases/tag/v3.2.2)，构建 23 |
 | 技术栈 | Kotlin + Jetpack Compose + Material 3 |
 | 最低 Android 版本 | Android 8.0 (API 26) |
 | 目标 Android 版本 | Android 16 (API 36) |

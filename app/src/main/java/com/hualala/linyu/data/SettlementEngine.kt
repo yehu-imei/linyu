@@ -508,4 +508,50 @@ object SettlementEngine {
         "(balance|remain|surplus|account|wallet|pre|give|given|total|sum|count|id|no\\b|time|date|status|state)",
         RegexOption.IGNORE_CASE
     )
+
+    /**
+     * 判断 `/order/consumeOrder/result/query` 是否仍处于「原单未结算、预扣全额未退」态：
+     * `consumeMoney == 0` 且 `preDeductMoney > 0` 且 `preDeductMoneyAfter == preDeductMoney`。
+     * Issue #24 实测在 `queryUsing` 在线态提前过期但设备未真关阀时，结算查询会返回这组特征值。
+     */
+    internal fun isUnsettledPreDeductResponse(raw: String): Boolean {
+        val root = try {
+            com.google.gson.JsonParser().parse(raw)
+        } catch (_: Exception) {
+            return false
+        }
+        if (!root.isJsonObject) return false
+        val obj = root.asJsonObject
+        if (obj.get("success")?.asBoolean != true) return false
+        val data = obj.getAsJsonObject("data") ?: return false
+
+        fun num(key: String): Double? {
+            val el = data.get(key) ?: return null
+            if (el.isJsonNull || !el.isJsonPrimitive) return null
+            return el.asString.toDoubleOrNull()?.takeIf { it.isFinite() }
+        }
+
+        val consume = num("consumeMoney") ?: return false
+        val preDeduct = num("preDeductMoney") ?: return false
+        val preAfter = num("preDeductMoneyAfter") ?: return false
+        return consume == 0.0 && preDeduct > 0.0 && preAfter == preDeduct
+    }
+
+    internal suspend fun isOrderStillUnsettledPreDeduct(
+        orderNo: String,
+        snCode: String,
+        context: ProjectAuthContext
+    ): Boolean {
+        if (orderNo.isBlank()) return false
+        return try {
+            val raw = NetworkModule.apiService.consumeOrderResultRaw(snCode, orderNo, context.fields())
+            ProjectAuthRepository.requireCurrent(context)
+            isUnsettledPreDeductResponse(raw)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            // 网络短暂异常时不误判自动关停
+            true
+        }
+    }
 }

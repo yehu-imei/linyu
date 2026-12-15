@@ -4,6 +4,7 @@ import com.google.gson.Gson
 import com.hualala.linyu.model.BaseResponse
 import com.hualala.linyu.model.OrderStatus
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -73,5 +74,28 @@ class OrderUsageStatusTest {
         assertEquals(OrderPresence.Unknown, unknown.orderPresence("SN-1", "original"))
         val idle = BaseResponse<OrderStatus>(success = true, data = null)
         assertEquals(OrderPresence.Ended(), idle.orderPresence("SN-1", "original"))
+    }
+
+    @Test
+    fun `already-closed closeOrder message helper recognizes closed replies`() {
+        assertTrue(isAlreadyClosedCloseOrderMessage("订单已结束"))
+        assertTrue(isAlreadyClosedCloseOrderMessage("设备已关闭，请刷新"))
+        assertTrue(isAlreadyClosedCloseOrderMessage("订单不存在"))
+        assertFalse(isAlreadyClosedCloseOrderMessage(null))
+        assertFalse(isAlreadyClosedCloseOrderMessage("网络超时，请重试"))
+    }
+
+    @Test
+    fun `unsettled pre-deduct detector catches Issue 24 stale using state without blocking real settlement`() {
+        val stalePreDeduct = """{"success":true,"errorCode":0,"data":{"consumeMoney":0,"preDeductMoney":5000,"preDeductMoneyAfter":5000}}"""
+        val realSettled = """{"success":true,"errorCode":0,"data":{"consumeMoney":186,"preDeductMoney":5000,"preDeductMoneyAfter":4814}}"""
+        val realZeroConsume = """{"success":true,"errorCode":0,"data":{"consumeMoney":0,"preDeductMoney":0,"preDeductMoneyAfter":0}}"""
+        val failedQuery = """{"success":false,"errorCode":-1,"data":{"consumeMoney":0,"preDeductMoney":5000,"preDeductMoneyAfter":5000}}"""
+
+        assertTrue(SettlementEngine.isUnsettledPreDeductResponse(stalePreDeduct))
+        assertFalse(SettlementEngine.isUnsettledPreDeductResponse(realSettled))
+        assertFalse(SettlementEngine.isUnsettledPreDeductResponse(realZeroConsume))
+        assertFalse(SettlementEngine.isUnsettledPreDeductResponse(failedQuery))
+        assertFalse(SettlementEngine.isUnsettledPreDeductResponse("not-json"))
     }
 }

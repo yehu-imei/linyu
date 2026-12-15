@@ -364,14 +364,22 @@ object ShowerController {
 
         // 关阀前先保留开阀时间，停机确认后会清零。
         val startTime = PrefsHelper.getStartedAt(snCode)
-        val initial = orderPresence(snCode, original?.orderNo.orEmpty().ifBlank { orderNo }, auth)
+        val knownOrderNo = original?.orderNo.orEmpty().ifBlank { orderNo }
+        val initial = orderPresence(snCode, knownOrderNo, auth)
         ProjectAuthRepository.requireCurrent(session)
-        if (initial is OrderPresence.Ended) {
+        // 只有在明确被替换/他人占用、或手里根本没有原订单号时，才跳过 closeOrder。
+        // 若服务端 queryUsing 只是提前返回空闲但我们持有原 orderNo（#24：10~15 分钟缓存过期），
+        // 仍按原订单号下发一次 closeOrder，确保真正关阀并触发结算。
+        if (initial is OrderPresence.Ended && (initial.replacingOrderOwner != null || knownOrderNo.isBlank())) {
             clearClosedTarget(snCode, target)
             return CloseOutcome.Closed(startTime, replacingOrderOwner = initial.replacingOrderOwner)
         }
-        val orderNoResolved = (initial as? OrderPresence.Original)?.orderNo
-            ?: return CloseOutcome.Unconfirmed(startTime, "当前订单未确认，请稍后重试")
+        val preCheckWasIdle = initial is OrderPresence.Ended
+        val orderNoResolved = when (initial) {
+            is OrderPresence.Original -> initial.orderNo
+            is OrderPresence.Ended -> knownOrderNo
+            OrderPresence.Unknown -> return CloseOutcome.Unconfirmed(startTime, "当前订单未确认，请稍后重试")
+        }
 
         ProjectAuthRepository.requireCurrent(session)
         val current = target?.currentOrder()
@@ -391,6 +399,9 @@ object ShowerController {
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
+            if (preCheckWasIdle) {
+                return CloseOutcome.Unconfirmed(startTime, "关闭结果未确认，设备可能仍在出水", null)
+            }
             // 请求结果未知，仅复核原订单状态。
             val status = orderPresence(snCode, orderNoResolved, auth)
             ProjectAuthRepository.requireCurrent(session)
@@ -402,6 +413,10 @@ object ShowerController {
         }
 
         if (!close.success && close.errorCode != 307 && close.displayMessage?.contains("已在") != true) {
+            if (preCheckWasIdle && isAlreadyClosedCloseOrderMessage(close.displayMessage)) {
+                clearClosedTarget(snCode, target)
+                return CloseOutcome.Closed(startTime, close.displayMessage)
+            }
             return CloseOutcome.Failed(close.displayMessage ?: "关闭失败，请重试", close.displayMessage)
         }
 

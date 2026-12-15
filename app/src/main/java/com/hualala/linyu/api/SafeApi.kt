@@ -314,6 +314,17 @@ suspend fun QzxyService.updatePasswordSafe(
 //
 // 走这三个接口的设备**没有 4G**，手机是网关：服务端只下发费率包（downData），
 // 阀由手机通过 BLE 写进设备。详见 docs/蓝牙表适配调研.md
+//
+// 服务端自 2026-12 起对旧蓝牙接口拦截 Android 旧客户端标识，仅对 iOS 高版本放行；
+// 签名仅由业务字段计算（phoneSystem / version 不参与签名），故仅在此处覆盖蓝牙三接口的平台与版本字段。
+internal const val BLE_COMPAT_PHONE_SYSTEM = "ios"
+internal const val BLE_COMPAT_VERSION = "6.5.34"
+
+internal fun bleCompatAuth(auth: Map<String, String>): Map<String, String> =
+    auth + mapOf(
+        "phoneSystem" to BLE_COMPAT_PHONE_SYSTEM,
+        "version" to BLE_COMPAT_VERSION
+    )
 
 suspend fun QzxyService.bluetoothRateOrderSafe(
     deviceId: String,
@@ -337,7 +348,7 @@ suspend fun QzxyService.bluetoothRateOrderSafe(
         randomNumber = randomNumber,
         xfModel = xfModel,
         signature = signature,
-        auth = auth
+        auth = bleCompatAuth(auth)
     ).awaitString(),
     BleDownRateData::class.java
 )
@@ -384,7 +395,7 @@ suspend fun QzxyService.bluetoothUploadDataSafe(
         randomNumber = randomNumber,
         xfData = xfData,
         signature = signature,
-        auth = auth
+        auth = bleCompatAuth(auth)
     ).awaitString()
 )
 
@@ -393,6 +404,6 @@ suspend fun QzxyService.bluetoothFailOrderSafe(
     signature: String,
     auth: Map<String, String>
 ): BaseResponse<Unit> = parse(
-    bluetoothFailOrder(consumeDate, signature, auth).awaitString(),
+    bluetoothFailOrder(consumeDate, signature, bleCompatAuth(auth)).awaitString(),
     Unit::class.java
 )

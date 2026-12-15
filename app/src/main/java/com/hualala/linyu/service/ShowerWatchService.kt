@@ -190,7 +190,24 @@ class ShowerWatchService : Service() {
             if (ShowerController.isClosing(snCode)) continue
             if (target.currentOrder() == null) continue
 
-            if (status is OrderPresence.Ended && finish(target, status.replacingOrderOwner)) return
+            if (status is OrderPresence.Ended) {
+                if (status.replacingOrderOwner == null && target.orderNo.isNotBlank()) {
+                    val deviceCtx = try {
+                        com.hualala.linyu.data.ProjectAuthRepository.forDevice(snCode)
+                    } catch (e: kotlinx.coroutines.CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        null
+                    }
+                    if (deviceCtx != null &&
+                        SettlementEngine.isOrderStillUnsettledPreDeduct(target.orderNo, snCode, deviceCtx)
+                    ) {
+                        AppLogger.w("ShowerWatch：$snCode 查询空闲但订单仍处于未结算预扣态，暂不判自动关闭")
+                        continue
+                    }
+                }
+                if (finish(target, status.replacingOrderOwner)) return
+            }
         }
         AppLogger.i("ShowerWatch 退出监控 $snCode")
     }
