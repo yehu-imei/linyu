@@ -80,7 +80,7 @@ fun DeviceDetailDialog(
                 if (isBle) {
                     Spacer(Modifier.height(10.dp))
                     Text(
-                        "使用期间请保持蓝牙开启并留在设备附近，以便结束用水。",
+                        "使用时请保持蓝牙开启并靠近设备",
                         fontSize = 13.sp,
                         color = AppColors.TextSecondary,
                         lineHeight = 18.sp
@@ -130,8 +130,7 @@ fun DeviceDetailDialog(
             title = { Text("结束当前用水并重新开启？") },
             text = {
                 Text(
-                    "这会立即通过蓝牙关闭该设备阀门，确认回到空闲后开始你的计费。" +
-                        "若现场确实有人正在用水，对方出水会被直接中断。请确认现场无人使用后再继续。"
+                    "将通过蓝牙强制关阀后开始你的计费"
                 )
             },
             confirmButton = {

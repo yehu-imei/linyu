@@ -5,6 +5,7 @@ import com.hualala.linyu.utils.AppLogger
 import com.hualala.linyu.utils.PrefsHelper
 import okhttp3.Interceptor
 import okhttp3.OkHttpClient
+import java.util.concurrent.TimeUnit
 import retrofit2.Retrofit
 import retrofit2.converter.gson.GsonConverterFactory
 
@@ -80,11 +81,11 @@ object NetworkModule {
             val isQuietWalletPoll = path == "/account/wallet" && resp.code == 200 && bizSuccess == true
             if (!isQuietWalletPoll) {
                 if (resp.isSuccessful && bizSuccess != false) {
-                    val codeSuffix = bizCode?.takeIf { it != 0 }?.let { " code=$it" }.orEmpty()
+                    val codeSuffix = bizCode?.takeIf { it != 0 }?.let { " errorCode=$it" }.orEmpty()
                     AppLogger.i("HTTP ${resp.code} ${req.method} $path (${took}ms) project=$proj$codeSuffix")
                 } else {
                     val detail = listOfNotNull(
-                        bizCode?.let { "code=$it" },
+                        bizCode?.let { "errorCode=$it" },
                         bizMsg?.takeIf { it.isNotBlank() }?.let { "msg=$it" }
                     ).joinToString(" ")
                     AppLogger.w(
@@ -107,6 +108,10 @@ object NetworkModule {
     }
 
     private val okHttpClient = OkHttpClient.Builder()
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(20, TimeUnit.SECONDS)
+        .writeTimeout(20, TimeUnit.SECONDS)
+        .callTimeout(30, TimeUnit.SECONDS)
         .addInterceptor(authInterceptor)
         .addInterceptor(appLogInterceptor)
         .build()

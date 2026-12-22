@@ -108,6 +108,16 @@ class AppLoggerMaskingTest {
     }
 
     @Test
+    fun `http summary errorCode is preserved while sms code stays masked`() {
+        val waiting = masked("HTTP 200 POST /order/tcpDevice/query/downRateResult (128ms) project=4375 errorCode=1")
+        assertTrue(waiting.contains("errorCode=1"))
+
+        val occupied = masked("HTTP 200 POST /order/tcpDevice/query/rateOrder/using (176ms) project=4375 [errorCode=307 msg=设备正在使用中]")
+        assertTrue(occupied.contains("errorCode=307"))
+        assertTrue(occupied.contains("设备正在使用中"))
+    }
+
+    @Test
     fun `async file write flushes before tailLines and crash write persists synchronously`() {
         val tempFile = java.io.File.createTempFile("linyu_logger_test_", ".txt")
         try {

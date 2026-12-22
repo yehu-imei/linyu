@@ -194,19 +194,23 @@ object ShowerController {
      * 那种情况下不给提示的话，用户只会看到服务端的「设备不在线」。
      */
     const val UNSUPPORTED_DEVICE_MESSAGE =
-        "该设备需通过手机蓝牙开启，请在本 App 内操作（桌面小组件暂不支持）"
+        "蓝牙设备暂不支持小组件，请在应用内开启"
+
+    internal const val APP_CONFIRM_BUDGET_MS = 12_000L
 
     /**
      * 开阀。
      *
      * @param budgetMs 确认轮询的总预算。小组件跑在广播里（`goAsync()` 约 10 秒上限），
      *                 必须设上限，超了就返回 [OpenOutcome.Unknown]。
-     *                 App 内部调用可以给大一点。
+     *                 App 内部调用传 [APP_CONFIRM_BUDGET_MS] 并开启 [budgetFromDownRate]。
+     * @param budgetFromDownRate true 时在 `downRate` 成功返回后独立起算确认预算，避免接口偶发慢响应吃光轮询窗口。
      */
     suspend fun openValve(
         snCode: String,
         device: DeviceInfo? = null,
         budgetMs: Long = 6_000L,
+        budgetFromDownRate: Boolean = false,
         restoreTarget: ShowerOrderTarget? = null,
         expectedOwner: String? = null,
         canStartNewOrder: () -> Boolean = { true }
@@ -234,9 +238,10 @@ object ShowerController {
             restoreTarget.currentOrder()?.takeIf { it.snCode == snCode }
                 ?: return OpenOutcome.Failed("原订单已结束")
         }
-        val auth = try { ProjectAuthRepository.forDevice(snCode, device).fields() }
+        val projectContext = try { ProjectAuthRepository.forDevice(snCode, device) }
         catch (e: CancellationException) { throw e }
         catch (e: com.hualala.linyu.api.ProjectAuthException) { return OpenOutcome.Failed(e.message ?: "设备账户不可用") }
+        val auth = projectContext.fields()
         ProjectAuthRepository.requireCurrent(session)
         val deadline = System.currentTimeMillis() + budgetMs
 
@@ -259,6 +264,29 @@ object ShowerController {
                 return OpenOutcome.InUseByOthers("设备占用中")
             }
             CloudOpenStep.InvalidRestore -> {
+                if (existing.deviceInUse == false && restoreTarget != null && !restoreOrder?.orderNo.isNullOrBlank()) {
+                    val state = try {
+                        SettlementEngine.probeUnsettledPreDeduct(restoreOrder!!.orderNo, snCode, projectContext)
+                    } catch (_: com.hualala.linyu.api.ProjectAuthException) {
+                        return OpenOutcome.Failed("登录状态已变化，请重新登录")
+                    }
+                    when (state) {
+                        SettlementEngine.UnsettledPreDeductState.UNSETTLED -> {
+                            ProjectAuthRepository.requireCurrent(session)
+                            if (restoreTarget.currentOrder() == null) {
+                                return OpenOutcome.Failed("原订单已变化，请刷新设备")
+                            }
+                            AppLogger.w("恢复核对：$snCode 查询空闲但原订单仍处于未结算预扣态，继续恢复")
+                            ensureActiveOrder(snCode, restoreOrder.orderNo, device)
+                            rememberDevice(device)
+                            return OpenOutcome.Resumed(restoreOrder.orderNo)
+                        }
+                        SettlementEngine.UnsettledPreDeductState.NETWORK_ERROR -> {
+                            return OpenOutcome.Failed("网络异常，暂时无法确认原订单状态")
+                        }
+                        SettlementEngine.UnsettledPreDeductState.SETTLED_OR_OTHER -> Unit
+                    }
+                }
                 if (restoreTarget != null) clearClosedTarget(snCode, restoreTarget)
                 val msg = if (existing.deviceInUse == false) "原订单已结束，请重新开启" else "原订单已变化，请核对设备"
                 return OpenOutcome.Failed(msg)
@@ -281,9 +309,8 @@ object ShowerController {
             )
         }
 
-        // 3. 轮询确认开阀（最多 9 次 × 700ms，与 App 内一致）
-        var opened = false
-        var autoDiscon = resp.data?.autoDisConTime ?: 0
+        // 3. 轮询确认开阀
+        val baseAutoDiscon = resp.data?.autoDisConTime ?: 0
 
         // ⚠️ 这个响应里**本来就带 orderNo**，别再扔掉了。
         //
@@ -296,31 +323,44 @@ object ShowerController {
         //   downRateResult resp = {"...","consumeDate":"20260918150627",
         //                          "orderNo":"13200000000000000000","state":1,"result":0,...}
         // 服务端第一次确认开阀时就把 orderNo 给了，白白再问一趟没有任何道理。
-        var confirmedOrderNo = ""
-        for (i in 0..8) {
-            if (i > 0 && System.currentTimeMillis() >= deadline) return OpenOutcome.Unknown
-            delay(700)
-            try {
+        val confirmed = CloudOpenConfirmation.confirm(
+            budgetMs = budgetMs,
+            overallDeadlineMs = if (budgetFromDownRate) null else deadline,
+            maxAttempts = if (budgetFromDownRate) 12 else 9,
+            pollDownRateResult = {
                 val r = NetworkModule.apiService.downRateResultSafe(
                     snCode = snCode, auth = auth
                 )
                 ProjectAuthRepository.requireCurrent(session)
                 val d = r.data
                 if (r.success && (d?.state == 0 || d?.result == 0 || d?.orderNo != null)) {
-                    opened = true
-                    confirmedOrderNo = d?.orderNo.orEmpty()
-                    val autoTime = d?.autoDisConTime
-                    if (autoTime != null && autoTime > 0) autoDiscon = autoTime
-                    break
+                    CloudOpenConfirmed(
+                        orderNo = d?.orderNo.orEmpty(),
+                        autoDisconSec = d?.autoDisConTime?.takeIf { it > 0 } ?: baseAutoDiscon
+                    )
+                } else {
+                    null
                 }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (_: Exception) {
-                // 单次轮询失败不算失败，继续下一轮
+            },
+            fallbackQueryUsing = {
+                val q = NetworkModule.apiService.queryUsingSafe(
+                    snCode = snCode, auth = auth
+                )
+                ProjectAuthRepository.requireCurrent(session)
+                val fallbackOrderNo = q.ownedOrderNo(snCode)
+                if (fallbackOrderNo != null) {
+                    AppLogger.i("开阀结果由 queryUsing 兜底确认：$snCode orderNo=$fallbackOrderNo")
+                    CloudOpenConfirmed(
+                        orderNo = fallbackOrderNo,
+                        autoDisconSec = baseAutoDiscon
+                    )
+                } else {
+                    null
+                }
             }
-        }
-        // 已受理开阀，轮询始终未确认结果。
-        if (!opened) return OpenOutcome.Unknown
+        ) ?: return OpenOutcome.Unknown
+        val confirmedOrderNo = confirmed.orderNo
+        val autoDiscon = confirmed.autoDisconSec
         ProjectAuthRepository.requireCurrent(session)
 
         // 4. 落盘：开阀时间戳 / 活跃订单 / 自动关停倒计时 / 上次使用设备

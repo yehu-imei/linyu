@@ -910,7 +910,13 @@ class MainViewModel : ViewModel() {
                 // 「查询是否已有订单 → 开阀 → 轮询确认 → 落盘」这套流程在 ShowerController 里，
                 // 桌面小组件也走同一份逻辑；这里只负责 MQTT、界面状态与结果提示
                 mqttManager?.connect(phone)
-                val outcome = ShowerController.openValve(snCode, device, restoreTarget = restoreTarget)
+                val outcome = ShowerController.openValve(
+                    snCode = snCode,
+                    device = device,
+                    budgetMs = ShowerController.APP_CONFIRM_BUDGET_MS,
+                    budgetFromDownRate = true,
+                    restoreTarget = restoreTarget
+                )
 
                 when (outcome) {
                     is OpenOutcome.Resumed -> {
@@ -969,7 +975,7 @@ class MainViewModel : ViewModel() {
                     OpenOutcome.Unknown -> {
                         // 开阀请求已受理，轮询结束后仍无确认，保持未知状态。
                         showerError = ShowerError(
-                            "开启结果未确认，请检查是否出水，勿重复开启",
+                            "开启结果未确认，请检查是否出水",
                             ShowerErrorKind.UNKNOWN_RESULT
                         )
                         mqttManager?.disconnect()
@@ -1010,13 +1016,13 @@ class MainViewModel : ViewModel() {
     ) {
         val ctx = appContext
         if (ctx == null) {
-            showerError = ShowerError("应用上下文丢失，请重试", ShowerErrorKind.UNKNOWN_RESULT)
+            showerError = ShowerError("应用上下文丢失，请重试", ShowerErrorKind.BAD_DEVICE)
             return
         }
 
         // 蓝牙通道互斥：小组件服务可能正在操作同一台设备，两边同时 connectGatt 会互抢连接
         if (!BleArbiter.begin(snCode, "app")) {
-            showerError = ShowerError("该设备正在处理其他蓝牙操作，请稍候再试", ShowerErrorKind.UNKNOWN_RESULT)
+            showerError = ShowerError("该设备正在处理其他蓝牙操作，请稍候再试", ShowerErrorKind.BAD_DEVICE)
             return
         }
 
@@ -1097,7 +1103,7 @@ class MainViewModel : ViewModel() {
                 PrefsHelper.unmarkBleDevice(snCode)
                 bleOccupiedSn.remove(snCode)
                 showerError = ShowerError(
-                    if (forceReplace) "这台是云端联网设备（不支持蓝牙直连），无法通过蓝牙结束他人用水"
+                    if (forceReplace) "云端设备不支持蓝牙强制关阀"
                     else "这台设备不支持蓝牙控制，已切回普通方式，请重试",
                     ShowerErrorKind.BAD_DEVICE
                 )

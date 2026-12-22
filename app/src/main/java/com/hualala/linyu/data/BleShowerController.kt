@@ -289,7 +289,7 @@ object BleShowerController {
                     }
                 }
                 if (InstalledPlugins.isInstalled(InstalledPlugins.BLE_IGNORE_OCCUPIED)) {
-                    return OpenOutcome.Occupied("上次开启结果未确认且设备当前非空闲，是否强制结束当前用水并重新开启？")
+                    return OpenOutcome.Occupied("上次开启未确认且设备占用中，是否强制重开？")
                 }
                 return OpenOutcome.Unconfirmed("上次开启结果仍未确认，请检查设备或在官方客户端核对")
             }
@@ -388,7 +388,7 @@ object BleShowerController {
                         AppLogger.w("蓝牙强制换单：设备 state=${st.state}，先发 0x22 结束当前用水")
                         if (!ble.closeValve()) {
                             AppLogger.w("蓝牙强制换单：关阀未确认")
-                            return OpenOutcome.Failed("未能结束当前用水，设备暂不允许关阀或信号弱，请靠近重试")
+                            return OpenOutcome.Failed("未能关阀，请靠近设备后重试")
                         }
                         onProgress("正在确认设备关阀状态…")
                         st = reconnectAndQuery(waitForValveClose = true)
@@ -412,12 +412,12 @@ object BleShowerController {
                         uploadedPendingRecord = true
                         if (!settleResult.recordCleared) {
                             ble.disconnect()
-                            return OpenOutcome.Failed("已关闭阀门并上传记录，但设备清理未确认，请靠近后重试")
+                            return OpenOutcome.Failed("已关阀并上传，设备清理未确认，请靠近重试")
                         }
                         // 补结算写回 0x86 后，必须断开重连才能在下次连接里拿到新的可用会话参数（避免 226）
                         onProgress("正在重新连接设备…")
                         st = reconnectAndQuery(waitForValveClose = false)
-                            ?: return OpenOutcome.Failed("已结束当前用水并结清记录，但重新连接失败，请再次点击开始")
+                            ?: return OpenOutcome.Failed("已结束上笔用水，重连失败，请重新开始")
                         AppLogger.i("蓝牙强制换单：清理记录重连后设备 state=${st.state}")
                     }
 
@@ -425,8 +425,8 @@ object BleShowerController {
                         ble.disconnect()
                         // ⚠️ 文案严禁包含英文字母（如 state=），否则会被 UserFeedback.message 过滤成通用「开启失败，请重试」！
                         return OpenOutcome.Failed(
-                            if (st.state == 1) "已发送关阀指令，但阀门仍在开启状态（可能处于设备保护期），请稍后重试"
-                            else "已发送关阀指令，但设备尚未回到空闲（状态码 ${st.state}），请稍后重试"
+                            if (st.state == 1) "阀门仍未关闭，请稍后重试"
+                            else "关阀后设备未空闲（状态码 ${st.state}），请重试"
                         )
                     }
                     pending?.let { p ->
@@ -444,7 +444,7 @@ object BleShowerController {
                     val msg = if (InstalledPlugins.isInstalled(InstalledPlugins.BLE_IGNORE_OCCUPIED)) {
                         "设备当前正在使用中，是否结束当前用水并重新开启？"
                     } else {
-                        "设备当前正在使用中。若前一位已用完未关水，可在「我的」页插件管理中安装「抢占开阀（开发中）」后结束当前用水并开启"
+                        "设备使用中。若无人使用，可安装「抢占开阀」插件强制开启"
                     }
                     return OpenOutcome.Occupied(msg)
                 }
@@ -538,7 +538,7 @@ object BleShowerController {
             } else {
                 // 命令发出去了但设备没回确认——**不能当失败**，费率包可能已经写进去了
                 AppLogger.w("费率包已发送但设备未确认，结果未知")
-                OpenOutcome.Unconfirmed("开启结果未确认，请检查是否出水，勿重复开启")
+                OpenOutcome.Unconfirmed("开启结果未确认，请检查是否出水")
             }
         } finally {
             // 连接留给结算流程复用（关阀还要用），这里不断开。

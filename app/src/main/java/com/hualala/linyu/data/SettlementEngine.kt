@@ -537,21 +537,36 @@ object SettlementEngine {
         return consume == 0.0 && preDeduct > 0.0 && preAfter == preDeduct
     }
 
+    internal enum class UnsettledPreDeductState { UNSETTLED, SETTLED_OR_OTHER, NETWORK_ERROR }
+
+    internal suspend fun probeUnsettledPreDeduct(
+        orderNo: String,
+        snCode: String,
+        context: ProjectAuthContext
+    ): UnsettledPreDeductState {
+        if (orderNo.isBlank()) return UnsettledPreDeductState.SETTLED_OR_OTHER
+        return try {
+            val raw = NetworkModule.apiService.consumeOrderResultRaw(snCode, orderNo, context.fields())
+            ProjectAuthRepository.requireCurrent(context)
+            if (isUnsettledPreDeductResponse(raw)) UnsettledPreDeductState.UNSETTLED
+            else UnsettledPreDeductState.SETTLED_OR_OTHER
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: ProjectAuthException) {
+            throw e
+        } catch (_: Exception) {
+            UnsettledPreDeductState.NETWORK_ERROR
+        }
+    }
+
     internal suspend fun isOrderStillUnsettledPreDeduct(
         orderNo: String,
         snCode: String,
         context: ProjectAuthContext
-    ): Boolean {
-        if (orderNo.isBlank()) return false
-        return try {
-            val raw = NetworkModule.apiService.consumeOrderResultRaw(snCode, orderNo, context.fields())
-            ProjectAuthRepository.requireCurrent(context)
-            isUnsettledPreDeductResponse(raw)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (_: Exception) {
-            // 网络短暂异常时不误判自动关停
-            true
-        }
+    ): Boolean = try {
+        probeUnsettledPreDeduct(orderNo, snCode, context) != UnsettledPreDeductState.SETTLED_OR_OTHER
+    } catch (_: ProjectAuthException) {
+        // 会话切换时勿在后台监控协程中崩溃或误判自动关停
+        true
     }
 }
