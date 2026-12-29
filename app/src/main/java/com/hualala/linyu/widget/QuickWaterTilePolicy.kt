@@ -38,7 +38,43 @@ internal object QuickWaterTilePolicy {
         val title: String,
         val subtitle: String,
         val defaultAction: Action
-    )
+    ) {
+        /** 这次渲染给用户看的动作快照，点击时拿它和实时状态比对。 */
+        val snapshot: RenderedSnapshot get() = snapshotOf(defaultAction)
+    }
+
+    /**
+     * 渲染快照：用户点下去之前**看到**的动作与目标。
+     *
+     * 只比高亮（STATE_ACTIVE）不够：「请先登录 / 选择设备」和「空闲可开阀」
+     * 都是不高亮，后台在这期间变空闲时，旧判定会把本意是打开 App 的点击
+     * 直接变成开阀扣费。快照把动作种类 + snCode + owner（关阀再加 orderNo）
+     * 一起钉住，点击时与实时模型不一致就只同步刷新、什么都不执行，
+     * 不依赖读回 subtitle 文案。
+     */
+    data class RenderedSnapshot(
+        val kind: Kind,
+        val snCode: String? = null,
+        val owner: String? = null,
+        val orderNo: String? = null
+    ) {
+        enum class Kind { START, STOP, RECONCILE, OPEN_APP, NO_OP }
+    }
+
+    fun snapshotOf(action: Action): RenderedSnapshot = when (action) {
+        is Action.Start -> RenderedSnapshot(
+            RenderedSnapshot.Kind.START, action.target.snCode, action.target.owner
+        )
+        is Action.Stop -> RenderedSnapshot(
+            RenderedSnapshot.Kind.STOP, action.target.snCode, action.target.owner,
+            action.target.orderNo
+        )
+        is Action.Reconcile -> RenderedSnapshot(
+            RenderedSnapshot.Kind.RECONCILE, action.target.snCode, action.target.owner
+        )
+        Action.OpenApp -> RenderedSnapshot(RenderedSnapshot.Kind.OPEN_APP)
+        Action.NoOp -> RenderedSnapshot(RenderedSnapshot.Kind.NO_OP)
+    }
 
     fun readCurrent(): Model {
         val session = NetworkModule.session()
@@ -171,24 +207,23 @@ internal object QuickWaterTilePolicy {
     }
 
     /**
-     * 防止磁贴陈旧显示引起的反向误触：
-     * - 用户看到高亮（使用中）去点击，本意是关水或查看多单；若后台刚自动结单变回空闲，绝不能反手新开一单。
-     * - 用户看到灰暗（空闲）去点击，本意是开水或选设备；若其他入口刚开起水来，绝不能反手把刚开的水关掉。
+     * 防止磁贴陈旧显示引起的误触：点击执行的必须是用户**看到**的那个动作、
+     * 那个目标。
+     *
+     * - 看到「请先登录 / 选择设备」（OpenApp）去点，后台刚变空闲可开阀：
+     *   绝不能反手开阀扣费，只同步刷新，让用户看着新状态再点一次。
+     * - 看到某台设备空闲去点，后台已切换设备 / 换账号 / 已开起水来：
+     *   目标对不上，同样只同步。
+     * - 看到「点此刷新」（Reconcile）去点，后台已对齐变空闲：
+     *   本意只是核对，不能顺手变成开阀。
+     * - 没有渲染快照（进程刚起来、还没同步过）：先同步，不执行任何动作。
+     *
+     * 同一动作同一目标的细微变化（失败提示消失、占用解除）不算不一致，
+     * 快照只钉动作种类 + snCode + owner（关阀加 orderNo）。
      */
-    fun resolveClick(observedActive: Boolean?, liveModel: Model): Action {
-        val action = liveModel.defaultAction
-        if (observedActive == null) return action
-        return if (observedActive) {
-            when (action) {
-                is Action.Start, is Action.Reconcile -> Action.NoOp
-                else -> action
-            }
-        } else {
-            when (action) {
-                is Action.Stop -> Action.NoOp
-                else -> action
-            }
-        }
+    fun resolveClick(rendered: RenderedSnapshot?, liveModel: Model): Action {
+        if (rendered == null) return Action.NoOp
+        return if (rendered == liveModel.snapshot) liveModel.defaultAction else Action.NoOp
     }
 
     /** API 26–28 无 subtitle 字段，合并为单行主标题 */

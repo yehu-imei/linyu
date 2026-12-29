@@ -143,7 +143,7 @@
             android:stopWithTask="false">
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
-                android:value="用水期间监控订单状态，以便设备超时自动关停或被外部关闭时及时清理界面状态并提醒用户" />
+                android:value="用水期间监控订单状态，以便设备超时自动关停或被外部关闭时及时清理界面状态并提醒用户；同时承接桌面小组件与快捷设置磁贴的云端开阀、状态对账与关阀结算，避免广播时限中断已发出的开阀指令" />
         </service>
 
         <!-- 小组件的蓝牙表开/关阀：RemoteViews 自身做不了 BLE，交给这个前台服务 -->

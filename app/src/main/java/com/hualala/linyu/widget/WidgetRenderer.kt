@@ -792,7 +792,13 @@ object WidgetRenderer {
          * 根本放不下，**完整原因由 `Notifier.showOpenFailed` 发横幅通知带出来**。
          * 以前失败只写一行日志，桌面上什么反应都没有，用户以为没点上。
          */
-        FAILED("开阀失败");
+        FAILED("开阀失败"),
+
+        /**
+         * 操作压根没能启动（前台服务启动被拒等）。
+         * 和 [FAILED] 分开：停止 / 刷新失败时写「开阀失败」是错的。
+         */
+        OPERATION_FAILED("操作失败");
 
         /**
          * 是「结果」而不是「过程」——渲染时不转圈，而且**按钮照常可点**。
@@ -801,7 +807,8 @@ object WidgetRenderer {
          */
         val isNotice: Boolean
             get() = this == FAILED || this == DEVICE_NOT_FOUND ||
-                this == NETWORK || this == IN_USE_BY_OTHERS
+                this == NETWORK || this == IN_USE_BY_OTHERS ||
+                this == OPERATION_FAILED
     }
 
 

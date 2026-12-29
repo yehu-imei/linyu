@@ -21,6 +21,8 @@ import com.hualala.linyu.utils.Notifier
 import com.hualala.linyu.utils.PrefsHelper
 import com.hualala.linyu.widget.LinYuWidget
 import com.hualala.linyu.widget.WidgetBridge
+import com.hualala.linyu.widget.WidgetBusyGate
+import com.hualala.linyu.widget.WidgetRenderer
 import com.hualala.linyu.widget.WidgetStartTarget
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -61,11 +63,12 @@ class WidgetBleService : Service() {
         val action = intent?.action
         val start = if (intent != null && action == ACTION_OPEN) WidgetStartTarget.fromIntent(intent) else null
         val stop = if (intent != null && action == ACTION_CLOSE) ShowerOrderTarget.fromIntent(intent) else null
+        val busyToken = intent?.getLongExtra(EXTRA_BUSY_TOKEN, 0L) ?: 0L
         val sn = start?.takeIf { it.canStart() }?.snCode ?: stop?.currentOrder()?.snCode
         if (sn == null) {
             // 系统已按前台服务启动，即使动作失效也要先完成前台服务交接。
             startForeground(ID_IGNORED_REQUEST, Notifier.minimal(this))
-            WidgetBridge.clearBusy()
+            WidgetBridge.finishControlAction(this, busyToken, WidgetBusyGate.Owner.SERVICE)
             LinYuWidget.refreshAll(this)
             stopSelf(startId)
             return START_NOT_STICKY
@@ -78,25 +81,26 @@ class WidgetBleService : Service() {
         scope.launch {
             try {
                 when {
-                    start != null -> doOpen(start, intent?.getStringExtra(EXTRA_MAC).orEmpty())
-                    stop != null -> doClose(stop)
+                    start != null -> doOpen(start, intent?.getStringExtra(EXTRA_MAC).orEmpty(), busyToken)
+                    stop != null -> doClose(stop, busyToken)
                 }
             } catch (t: Throwable) {
                 AppLogger.e("小组件蓝牙操作异常（$action）", t)
             } finally {
                 // ⚠️ 桌面上的「正在开启…/正在关闭…」由**服务**负责收尾。
                 //
-                // 小组件那边只 `markDelegated()`（它自己的收尾流程会跳过 busy），
-                // 所以所有出口都必须在这里清掉。少了这一句，关阀其实已经成功了，
-                // 卡片却会**一直转圈**停在「正在关闭…」——这条路径以前一次都没清过。
+                // busy 所有权在委托成功时已转给服务（token 认领），
+                // 所以所有出口都必须在这里收尾。少了这一句，关阀其实已经成功了，
+                // 卡片却会**一直转圈**停在「正在关闭…」。
                 //
                 // 例外：这次操作**又转交给了 App**（App 接手用它的连接关阀）——
-                // busy 由 App 在停止尝试结束时清（MainViewModel.endStopAttempt），
-                // 这里再清的话卡片会在关阀中途弹回「使用中」，看着像关闭被取消了。
+                // 所有权已转给 App，finishControlAction 在这里是空操作，
+                // busy 由 App 在停止尝试结束时清（MainViewModel.endStopAttempt）。
                 //
-                // 清 busy 要在 refreshAll **之前**：自己关的路径 doClose 里已经 `markFinished()` 过，
+                // 收尾要在 refreshAll **之前**：自己关的路径 doClose 里已经 `markFinished()` 过，
                 // 此时重绘会直接落到「空闲」，不会先闪一下「使用中」。
-                if (!WidgetBridge.consumeDelegated()) WidgetBridge.clearBusy()
+                // 留了失败提示时 finishControlAction 只负责展示与过期清理，不会立刻清掉。
+                WidgetBridge.finishControlAction(this@WidgetBleService, busyToken, WidgetBusyGate.Owner.SERVICE)
                 LinYuWidget.refreshAll(this@WidgetBleService)
                 stopSelf(startId)
             }
@@ -110,7 +114,7 @@ class WidgetBleService : Service() {
     }
 
     // ── 开阀 ──
-    private suspend fun doOpen(target: WidgetStartTarget, mac: String) {
+    private suspend fun doOpen(target: WidgetStartTarget, mac: String, busyToken: Long) {
         val snCode = target.snCode
         val auth = NetworkModule.session()
         if (auth.owner != target.owner || !target.canStart()) return
@@ -140,7 +144,7 @@ class WidgetBleService : Service() {
         if (NetworkModule.session().loginCode != auth.loginCode || !target.canStart()) return
         if (preCheck is com.hualala.linyu.data.AutoDeductCoordinator.PreOpenCheck.Blocked) {
             AppLogger.w("小组件蓝牙开阀前自动代扣未通过 ($snCode)：${preCheck.message}")
-            WidgetBridge.markNotice(com.hualala.linyu.widget.WidgetRenderer.DisabledReason.FAILED)
+            WidgetBridge.markNotice(this, busyToken, WidgetRenderer.DisabledReason.FAILED)
             Notifier.showOpenFailed(this, name, preCheck.message)
             return
         }
@@ -190,7 +194,7 @@ class WidgetBleService : Service() {
             is BleShowerController.OpenOutcome.Occupied -> {
                 val alreadyOccupied = PrefsHelper.occupiedSnCode == snCode
                 PrefsHelper.occupiedSnCode = snCode
-                WidgetBridge.markNotice(com.hualala.linyu.widget.WidgetRenderer.DisabledReason.IN_USE_BY_OTHERS)
+                WidgetBridge.markNotice(this, busyToken, WidgetRenderer.DisabledReason.IN_USE_BY_OTHERS)
                 Notifier.showOccupied(this, name, alert = !alreadyOccupied)
             }
             is BleShowerController.OpenOutcome.Failed ->
@@ -202,7 +206,7 @@ class WidgetBleService : Service() {
     }
 
     // ── 关阀（不依赖 App 进程）──
-    private suspend fun doClose(target: ShowerOrderTarget) {
+    private suspend fun doClose(target: ShowerOrderTarget, busyToken: Long) {
         val snCode = target.snCode
         val auth = NetworkModule.session()
         if (auth.owner != target.owner) return
@@ -216,7 +220,9 @@ class WidgetBleService : Service() {
         if (session == null || session.snCode != snCode) {
             // 没有会话（App 还没连过 / 会话已清理）→ 退回原有路径
             AppLogger.w("小组件蓝牙关阀缺少会话，退回 ShowerWatchService $snCode")
-            ShowerWatchService.finishShower(this, snCode, target)
+            if (!ShowerWatchService.finishShower(this, snCode, target, busyToken)) {
+                WidgetBridge.markNotice(this, busyToken, WidgetRenderer.DisabledReason.OPERATION_FAILED)
+            }
             return
         }
         if ((session.authOwner != null && session.authOwner != target.owner) ||
@@ -228,11 +234,11 @@ class WidgetBleService : Service() {
         // （App 若没有这条连接，它会自己重连设备重建会话再关，见 reconnectAndStopBle）。
         if (BleArbiter.appAlive) {
             AppLogger.i("小组件蓝牙关阀：App 存活，转交 App 处理 $snCode")
-            // ⚠️ 转交不等于结束：busy 继续**保留**（再标一次 delegated，让下面 finally 跳过清理），
+            // ⚠️ 转交不等于结束：busy 所有权转给 App，下面 finally 的服务收尾自动跳过，
             // 卡片会一直显示「正在关闭…」直到 App 把阀关掉。否则这里一返回 busy 就被清掉，
             // 卡片弹回「使用中」继续计时、过一两秒才变空闲——看着就像关闭被取消了。
             // App 那边在停止尝试结束时收尾（见 MainViewModel.endStopAttempt）。
-            WidgetBridge.markDelegated()
+            WidgetBridge.transferBusy(busyToken, WidgetBusyGate.Owner.APP)
             ShowerEvents.notifyStopBleRequest(snCode, target)
             return
         }
@@ -310,27 +316,45 @@ class WidgetBleService : Service() {
 
     companion object {
         private const val EXTRA_MAC = "mac"
+        private const val EXTRA_BUSY_TOKEN = "busyToken"
         private const val ID_IGNORED_REQUEST = 1007
         private const val ACTION_OPEN = "com.hualala.linyu.service.WIDGET_BLE_OPEN"
         private const val ACTION_CLOSE = "com.hualala.linyu.service.WIDGET_BLE_CLOSE"
 
-        /** 小组件请求开阀（蓝牙表） */
-        internal fun open(context: Context, target: WidgetStartTarget, mac: String) {
+        /**
+         * 小组件请求开阀（蓝牙表）。返回是否成功起服务：
+         * 失败时调用方保留 busy 所有权并当场提示，不留永久转圈。
+         */
+        internal fun open(context: Context, target: WidgetStartTarget, mac: String, busyToken: Long): Boolean {
             val i = Intent(context, WidgetBleService::class.java).apply {
                 action = ACTION_OPEN
                 target.putInto(this)
                 putExtra(EXTRA_MAC, mac)
+                putExtra(EXTRA_BUSY_TOKEN, busyToken)
             }
-            ContextCompat.startForegroundService(context, i)
+            return launch(context, i, "ble open")
         }
 
-        /** 小组件请求关阀（蓝牙表） */
-        internal fun close(context: Context, target: ShowerOrderTarget) {
+        /** 小组件请求关阀（蓝牙表）。返回是否成功起服务，语义同 [open]。 */
+        internal fun close(context: Context, target: ShowerOrderTarget, busyToken: Long): Boolean {
             val i = Intent(context, WidgetBleService::class.java).apply {
                 action = ACTION_CLOSE
                 target.putInto(this)
+                putExtra(EXTRA_BUSY_TOKEN, busyToken)
             }
-            ContextCompat.startForegroundService(context, i)
+            return launch(context, i, "ble close")
+        }
+
+        private fun launch(context: Context, intent: Intent, tag: String): Boolean {
+            return try {
+                ContextCompat.startForegroundService(context, intent)
+                true
+            } catch (e: Exception) {
+                AppLogger.w("蓝牙前台服务启动被拒（$tag）：${e.javaClass.simpleName} ${e.message}，降级为普通服务")
+                runCatching { context.startService(intent) }
+                    .onFailure { AppLogger.e("普通服务也起不来（$tag）", it) }
+                    .isSuccess
+            }
         }
     }
 }

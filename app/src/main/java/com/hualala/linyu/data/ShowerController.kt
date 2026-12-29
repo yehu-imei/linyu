@@ -201,10 +201,17 @@ object ShowerController {
     /**
      * 开阀。
      *
-     * @param budgetMs 确认轮询的总预算。小组件跑在广播里（`goAsync()` 约 10 秒上限），
-     *                 必须设上限，超了就返回 [OpenOutcome.Unknown]。
+     * @param budgetMs 确认轮询的总预算。超了就返回 [OpenOutcome.Unknown]。
      *                 App 内部调用传 [APP_CONFIRM_BUDGET_MS] 并开启 [budgetFromDownRate]。
      * @param budgetFromDownRate true 时在 `downRate` 成功返回后独立起算确认预算，避免接口偶发慢响应吃光轮询窗口。
+     * @param deadlineMs 绝对截止时间（epoch ms）。小组件 / 磁贴在点击那一刻定死并一路传进来：
+     *                 前置检查、查状态、发指令、确认轮询共用同一个截止，任何一步慢都不会
+     *                 在后面重新「续」出一段预算。截止已过且 `downRate` 还没发时直接失败
+     *                 （未发 = 可以安全重试）；已发则靠确认轮询 / 对账收尾。
+     * @param onDownRateDispatch `downRate` 发出**之前**同步调用。调用方借此区分
+     *                 「未发」（异常可当普通失败重试）与「已发」（异常 / 超时必须按
+     *                 结果未知处理，先对账再决定，绝不能直接重试重复下单），
+     *                 并把尝试记录提前落盘，进程被杀也不丢。
      */
     suspend fun openValve(
         snCode: String,
@@ -213,7 +220,9 @@ object ShowerController {
         budgetFromDownRate: Boolean = false,
         restoreTarget: ShowerOrderTarget? = null,
         expectedOwner: String? = null,
-        canStartNewOrder: () -> Boolean = { true }
+        canStartNewOrder: () -> Boolean = { true },
+        deadlineMs: Long? = null,
+        onDownRateDispatch: () -> Unit = {}
     ): OpenOutcome {
         require(snCode.isNotBlank()) { "snCode 不能为空" }
         val session = NetworkModule.session()
@@ -243,7 +252,7 @@ object ShowerController {
         catch (e: com.hualala.linyu.api.ProjectAuthException) { return OpenOutcome.Failed(e.message ?: "设备账户不可用") }
         val auth = projectContext.fields()
         ProjectAuthRepository.requireCurrent(session)
-        val deadline = System.currentTimeMillis() + budgetMs
+        val deadline = deadlineMs ?: (System.currentTimeMillis() + budgetMs)
 
         // 1. 设备上已经有订单 → 直接恢复，不再发 downRate
         val existing = NetworkModule.apiService.queryUsingSafe(
@@ -297,6 +306,14 @@ object ShowerController {
 
         // 2. 下发开阀指令
         if (!canStartNewOrder()) return OpenOutcome.Failed("设备选择已变化，请刷新后重试")
+        // 截止已过就别发了：还没发 = 明确失败，用户重试不会重复下单；
+        // 硬发出去却没时间确认，只能落进「结果未知」。
+        if (deadlineMs != null && System.currentTimeMillis() >= deadlineMs) {
+            return OpenOutcome.Failed("网络较慢，未能及时开阀，请重试")
+        }
+        // 从这一刻起按「已发」算：请求可能已经到达服务端，
+        // 后面任何异常 / 超时都不能再当普通失败让用户直接重试。
+        onDownRateDispatch()
         val resp = NetworkModule.apiService.downRateSafe(
             snCode = snCode, auth = auth
         )
