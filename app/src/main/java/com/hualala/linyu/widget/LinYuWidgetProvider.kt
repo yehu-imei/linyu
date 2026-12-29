@@ -115,6 +115,17 @@ open class LinYuWidgetProvider : AppWidgetProvider() {
         val pending = goAsync()
         CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
             var busyStarted = false
+            // busy 只是显示状态，拦不住已经发出的广播：双击、多个小组件
+            // 或磁贴并发点击时，必须先抢到互斥门闩才能执行控制动作，
+            // 否则两条协程都能通过下面的 canHandle 检查、重复下单/关阀。
+            if (!WidgetActionGate.tryAcquire()) {
+                // 不重绘：正在跑的那个动作收尾时会 renderAll。
+                // 这里若走 renderId，组件已被删除时它会 clearBusy，
+                // 反而把持有者的门闩误放掉。
+                AppLogger.i("Widget action ignored, another control action is in flight: $action")
+                pending.finish()
+                return@launch
+            }
             try {
                 WidgetBridge.ensureInit(context)
                 val canHandle = when (action) {
@@ -136,7 +147,15 @@ open class LinYuWidgetProvider : AppWidgetProvider() {
                 // 小组件里没有地方弹错误，只能落日志；界面靠重新渲染回落到真实状态
                 AppLogger.e("Widget action failed: $action", e)
             } finally {
-                if (busyStarted) finishAction(context, pending) else pending.finish()
+                // busyStarted 时由 finishControlAction 释放门闩（委托给
+                // 前台服务时则由服务收尾的 clearBusy 释放）；没真正开始
+                // 执行的动作（旧按钮等）在这里直接释放。
+                if (busyStarted) {
+                    finishAction(context, pending)
+                } else {
+                    WidgetActionGate.release()
+                    pending.finish()
+                }
             }
         }
     }
@@ -345,6 +364,10 @@ internal object WidgetBridge {
 
     fun clearBusy() {
         busy = null
+        // 委托给前台服务（关阀 / 蓝牙开阀）或转交 App 的动作不走
+        // finishControlAction 收尾，而是由服务/App 在这里清 busy；
+        // 互斥门闩跟着一起释放，动作才算真正结束。
+        WidgetActionGate.release()
         // unknown 不清：它表示"上一次操作结果未知"，要等用户手动刷新或 App 对齐后才消
     }
 
@@ -415,6 +438,14 @@ internal object WidgetBridge {
         stopTarget: ShowerOrderTarget? = null
     ) {
         val app = context.applicationContext
+        // 与小组件广播共用同一把门闩：磁贴和桌面小组件并发点击时
+        // 也只能有一个控制动作在跑。
+        if (!WidgetActionGate.tryAcquire()) {
+            AppLogger.i("Control action ignored, another control action is in flight: $action")
+            ensureInit(app)
+            renderAll(app)
+            return
+        }
         controlScope.launch {
             try {
                 ensureInit(app)
@@ -430,7 +461,9 @@ internal object WidgetBridge {
     }
 
     fun finishControlAction(context: Context) {
-        // 这次操作已经交给前台服务了（停止用水 / 蓝牙开阀），busy 归服务管，这里什么都不做
+        // 这次操作已经交给前台服务了（停止用水 / 蓝牙开阀），busy 归服务管，这里什么都不做；
+        // 互斥门闩也继续由服务持有，直到它收尾时 clearBusy 才释放，
+        // 否则关阀还在跑时第二次点击又能重复委托一遍。
         if (consumeDelegated()) return
         val notice = takeNotice()
         if (notice == null) {
@@ -438,6 +471,9 @@ internal object WidgetBridge {
             renderAll(context)
             return
         }
+        // 提示展示期间按钮本来就可点（用户多半想重试），门闩现在就释放，
+        // 不等提示消失；延迟清提示只动 busy 显示，不再碰门闩。
+        WidgetActionGate.release()
         renderAll(context)
         Handler(Looper.getMainLooper()).postDelayed({
             // 只在提示还挂着时清它。这几秒里用户又点了别的按钮的话，
