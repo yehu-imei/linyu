@@ -34,6 +34,18 @@ import java.util.concurrent.atomic.AtomicInteger
 import com.hualala.linyu.data.SettlementEngine
 
 /**
+ * 自动关停结算时鉴权解析失败，监控该不该停。
+ *
+ * 只有真失效才停：已登出（下一轮 watch 循环本来也会 break），
+ * 或订单已被别处清理（没什么可结算的了）。
+ * 仍登录且订单还在时失败只可能是瞬时的（网络抖动、项目账户还没同步上），
+ * 返回 false 让 watch 下一轮重新查订单、重试结算，
+ * 而不是永久退出把订单卡在「使用中」。
+ */
+internal fun watchFinishAuthFailureShouldStop(isLoggedIn: Boolean, isRunning: Boolean): Boolean =
+    !isLoggedIn || !isRunning
+
+/**
  * 用水监控（前台服务）。
  *
  * ## 为什么必须有它
@@ -226,7 +238,23 @@ class ShowerWatchService : Service() {
         val orderNo = target.currentOrder()?.orderNo ?: return !ShowerController.isRunning(snCode)
         val settlementContext = try { com.hualala.linyu.data.ProjectAuthRepository.forDevice(snCode) }
         catch (e: kotlinx.coroutines.CancellationException) { throw e }
-        catch (_: Exception) { return true }
+        catch (e: Exception) {
+            // 鉴权解析可能只是瞬时失败：查设备档案的网络请求抛 IOException，
+            // 或项目账户同步失败（refreshAccounts 吞掉网络错误保留旧映射）后
+            // forProject 找不到账户。此时本地订单还没清，直接 return true 会让
+            // 监控永久退出，订单卡「使用中」、结算通知不发，直到用户打开 App。
+            // 仍登录且订单还在就返回 false，下一轮（15 秒后）重新查订单再重试；
+            // 真失效（已登出 / 订单已被别处清理）才停，和上面几条提前返回一致。
+            val stop = watchFinishAuthFailureShouldStop(
+                isLoggedIn = PrefsHelper.isLoggedIn,
+                isRunning = ShowerController.isRunning(snCode)
+            )
+            AppLogger.w(
+                "ShowerWatch 结算鉴权失败 $snCode: ${e.message}，" +
+                    if (stop) "登录/订单已失效，退出监控" else "保留监控，下一轮重试"
+            )
+            return stop
+        }
 
         // ⚠️ 顺序要紧：先清本地状态，小组件的 isRunning() 才会变 false。
         // 以前没有这一步，所以自动关停后小组件永远停在「使用中」。
