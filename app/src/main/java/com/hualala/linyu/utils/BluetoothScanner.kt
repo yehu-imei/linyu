@@ -128,22 +128,28 @@ class BluetoothScanner(
 /**
  * 扫描层判定一台广播设备是不是热水器。
  *
- * 以前用 `contains("KLCXKJ-Water")`：任何蓝牙设备改名成
- * `xxKLCXKJ-Waterxx`（比如耳机）都会混进附近设备列表，点开还查不到台账。
- * 现在只要求广播名以该前缀**开头**，不再拿广播服务 UUID 二次确认：
- * 热水器的 FF00 是连接后 GATT 里的服务，固件未必把它写进广播包，
- * 广播里带了别的 UUID（或只带厂商数据）时硬过滤会把真设备挡在列表外，
- * 表现为「未发现附近设备」且根本走不到查台账那一步。冒充设备即便混进来，
- * 后续查台账/连接验 FF00/FF01/FF02 也会把它筛掉，不值得在扫描层误杀真机。
+ * 只要求广播名（trim 后）**包含** `KLCXKJ-Water`，不拿广播服务 UUID
+ * 二次确认、也不要求名字以它开头：没有多固件样本证明广播名永远以
+ * 该串开头，固件在前面加楼栋/批次前缀、或带空白时，startsWith 硬过滤
+ * 会和之前的 UUID 硬过滤一样把真设备整批挡在列表外，表现为
+ * 「未发现附近设备」且根本走不到查台账那一步。改名冒充的设备即便
+ * 混进列表，后续查台账 / 连接验 FF00/FF01/FF02 也会把它筛掉；
+ * 列表多一台查不到台账的设备，远比真机扫不到代价小。
  */
 internal object BluetoothDeviceNamePolicy {
-    private const val DEVICE_NAME_PREFIX = "KLCXKJ-Water"
+    private const val DEVICE_NAME_MARKER = "KLCXKJ-Water"
 
     fun isCandidate(deviceName: String): Boolean =
-        deviceName.startsWith(DEVICE_NAME_PREFIX, ignoreCase = true)
+        deviceName.trim().contains(DEVICE_NAME_MARKER, ignoreCase = true)
 
-    /** 名字像热水器但没通过判定（子串冒充），值得记一条日志。 */
-    fun isNearMiss(deviceName: String): Boolean =
-        deviceName.contains(DEVICE_NAME_PREFIX, ignoreCase = true) &&
-            !isCandidate(deviceName)
+    /**
+     * 名字像热水器但没通过判定，值得记一条日志。
+     * 判定已降为 contains 后，近似名只剩「含标记的近似拼写」这类
+     * 排查线索：含 Water 却不含完整标记的名字记一条，方便真机改名时定位。
+     */
+    fun isNearMiss(deviceName: String): Boolean {
+        val name = deviceName.trim()
+        return !isCandidate(name) && name.contains("Water", ignoreCase = true) &&
+            name.contains("KLCXKJ", ignoreCase = true)
+    }
 }

@@ -292,10 +292,11 @@ class WidgetBleService : Service() {
                 Notifier.showFinished(this, name, elapsed, money)
             }
             is BleShowerController.SettleOutcome.PartialSettlement -> {
-                ShowerController.markFinished(snCode)
-                AppLogger.w("小组件蓝牙关阀已完成，结算待处理 $snCode")
-                ShowerEvents.notifyFinished(ShowerEvents.Finished(snCode, name, elapsed, null, autoClosed = false, target = target))
-                Notifier.showFinished(this, name, elapsed, null)
+                // 阀已关、上传未确认：保留活跃订单与落盘 session，
+                // 交监控探活重试 upload；清掉就再没人能补这笔账。
+                AppLogger.w("小组件蓝牙关阀已完成，结算待补，保留订单与会话等监控重试 $snCode")
+                ShowerWatchService.start(this, snCode)
+                Notifier.showSettling(this, Notifier.ID_FINISHED, "使用结束 · $name", elapsed)
             }
             is BleShowerController.SettleOutcome.CloseFailed -> {
                 AppLogger.w("小组件蓝牙关阀未完成：$outcome")

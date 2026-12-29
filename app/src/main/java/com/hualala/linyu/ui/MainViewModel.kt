@@ -513,6 +513,7 @@ class MainViewModel : ViewModel() {
     override fun onCleared() {
         super.onCleared()
         BleArbiter.appAlive = false
+        BleArbiter.clearAppConnection()
         stopTimer()
         sessionJob.cancel()
         mqttManager?.disconnect(); scanner?.stopScan()
@@ -1055,6 +1056,7 @@ class MainViewModel : ViewModel() {
                 bleOccupiedSn.remove(snCode)
                 ownerBySn[snCode] = true
                 bleSession = result.session
+                if (ble.isReady) BleArbiter.markAppConnectionReady(snCode)
                 // 会话落盘：小组件服务是另一个入口，关阀时要读它（App 退出也能关阀）
                 PrefsHelper.bleSessionJson = gson.toJson(result.session)
                 // ✅ 开阀成功 ⇒ 这台**确实**是蓝牙表，记下来，以后直接走蓝牙
@@ -1070,6 +1072,7 @@ class MainViewModel : ViewModel() {
                 // 恢复用水：设备本来就在出水，不再写费率包、不再重新开阀。
                 // 沿用当前 BLE 连接（session）进入使用页，让用户能继续计时、也能关阀。
                 bleSession = result.session
+                if (ble.isReady) BleArbiter.markAppConnectionReady(snCode)
                 PrefsHelper.bleSessionJson = gson.toJson(result.session)
                 AppLogger.i("蓝牙恢复用水，进入使用页")
                 enterShowerState(null, snCode, device, 0)
@@ -1131,6 +1134,7 @@ class MainViewModel : ViewModel() {
 
             is BleShowerController.OpenOutcome.Unconfirmed -> {
                 showerError = ShowerError(result.message, ShowerErrorKind.UNKNOWN_RESULT)
+                if (ble.isReady) BleArbiter.markAppConnectionReady(snCode)
                 // ⚠️ **故意不断开**：费率包可能已经写进设备、水正在流，
                 // 断开等于把唯一的关阀通道也扔掉了。留在使用页让用户能停。
             }
@@ -1149,6 +1153,7 @@ class MainViewModel : ViewModel() {
      * 所以「开阀未确认」那种情况必须保留连接。
      */
     private fun releaseBle() {
+        BleArbiter.clearAppConnection(bleSession?.snCode)
         bleController?.disconnect()
         bleController = null
         bleSession = null
@@ -1628,9 +1633,22 @@ class MainViewModel : ViewModel() {
                         if (bleController === ble && bleSession === session) releaseBle()
                     }
                     is BleShowerController.SettleOutcome.PartialSettlement -> {
-                        finishShower(snCode, null, target)
-                        if (affectsPage) toastMessage = "已关闭，金额请稍后查看账单"
-                        if (bleController === ble && bleSession === session) releaseBle()
+                        // 阀已关、上传未确认：**不清活跃订单、不清 session**，
+                        // 监控探活凭落盘 session 重试 upload（state=3/6 分支）。
+                        // 以前这里 finishShower + releaseBle 把凭据全清了，
+                        // 注释说「监控补结算」但监控根本无从补起。
+                        // 只断开 App 手里的连接并注销 ready 登记，
+                        // 否则探活会被「App 正握着连接」闸门挡住。
+                        if (bleController === ble) {
+                            ble.disconnect()
+                            bleController = null
+                            BleArbiter.clearAppConnection(snCode)
+                        }
+                        if (bleSession == null) bleSession = session
+                        PrefsHelper.bleSessionJson = gson.toJson(session)
+                        ShowerWatchService.start(context, snCode)
+                        toastMessage = "已关闭，结算待完成，稍后自动重试"
+                        AppLogger.w("蓝牙关阀已完成、结算待补，保留订单与会话等监控重试 $snCode")
                     }
                     is BleShowerController.SettleOutcome.CloseFailed -> {
                         toastMessage = "关闭结果未确认，设备可能仍在出水"

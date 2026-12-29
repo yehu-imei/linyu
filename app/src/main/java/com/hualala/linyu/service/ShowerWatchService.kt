@@ -119,7 +119,17 @@ class ShowerWatchService : Service() {
             val deadline = intent.getLongExtra(EXTRA_DEADLINE, 0L)
             // startForegroundService 起的服务 5 秒内必须挂前台通知，
             // 即使指令已经失效也要先完成交接。
-            attachForeground(Notifier.showStarting(this, deviceNameFor(target?.snCode.orEmpty())))
+            // REFRESH 只是只读对账，不能挂「正在开启」：有活跃订单就挂
+            // 使用中通知，没有就挂最简通知，别让用户以为又开了一单。
+            if (widgetAction == LinYuWidgetProvider.ACTION_REFRESH) {
+                val orders = PrefsHelper.getActiveOrders()
+                attachForeground(
+                    if (orders.isNotEmpty()) inUseNotification(orders)
+                    else Notifier.minimal(this)
+                )
+            } else {
+                attachForeground(Notifier.showStarting(this, deviceNameFor(target?.snCode.orEmpty())))
+            }
             if (target == null ||
                 (widgetAction != LinYuWidgetProvider.ACTION_START &&
                     widgetAction != LinYuWidgetProvider.ACTION_REFRESH)
@@ -321,9 +331,9 @@ class ShowerWatchService : Service() {
      *
      * 控频/防抢连接三道闸：
      * 1. 调用方保证至少间隔 [BLE_PROBE_INTERVAL_MS] 才探一次，失败退避；
-     * 2. App 活着时它可能握着用水连接，直接跳过不另起 GATT 抢连接
-     *    （代价：App 前台用水期间自动关停要等 App 退出后才被发现，
-     *    或由用户手动停止——比抢断关阀连接安全）；
+     * 2. App 正握着这台设备的 ready 连接时跳过，不另起 GATT 抢连接
+     *    （只认 BleArbiter 登记的 ready 连接，不认 ViewModel 存活——
+     *    App 切后台时 ViewModel 还活着但没握连接，探活必须能跑）；
      * 3. 走 [BleArbiter] 令牌，与 App/小组件的开阀关阀互斥。
      *
      * state 判定：1=还在出水；3/6=已关阀有遗留记录，走 closeAndSettle
@@ -333,7 +343,7 @@ class ShowerWatchService : Service() {
      */
     private suspend fun probeBleDevice(target: ShowerOrderTarget): BleProbeResult {
         val snCode = target.snCode
-        if (BleArbiter.appAlive) return BleProbeResult.StillRunning
+        if (BleArbiter.appHoldsReadyConnection(snCode)) return BleProbeResult.StillRunning
         val order = target.currentOrder() ?: return BleProbeResult.RetryLater
         val auth = NetworkModule.session()
         if (auth.owner != target.owner || auth.loginCode.isBlank() || auth.telephone.isBlank()) {

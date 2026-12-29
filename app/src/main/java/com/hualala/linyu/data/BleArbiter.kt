@@ -41,9 +41,34 @@ object BleArbiter {
     /** 占用超时（毫秒）。超过这个时间视为上一次操作已失效，允许后来者接管 */
     private const val TIMEOUT_MS = 120_000L
 
-    /** App 的 MainViewModel 是否存活（存活 ⇒ 它可能持有 BLE 连接） */
+    /** App 的 MainViewModel 是否存活（只说明界面进程在，不代表握着连接） */
     @Volatile
     var appAlive: Boolean = false
+
+    /**
+     * App 当前正握着的、已就绪（ready）的 BLE 连接对应的 snCode；没有则为 null。
+     *
+     * 探活闸门只认这个：以前用 [appAlive] 拦探活，而 ViewModel 切后台也存活，
+     * 于是 App 开阀后切后台、或小组件开阀时 App 恰好在后台，自动关停探活
+     * 永远跑不起来。真正需要避开的只是「App 正握着这台设备的 ready 连接」
+     * 这一种情况，其余时候探活照常走 [begin] 令牌互斥即可。
+     */
+    @Volatile
+    private var appReadySnCode: String? = null
+
+    /** App 的连接就绪时登记（开阀成功 / 恢复用水 / 未确认保留连接）。 */
+    fun markAppConnectionReady(snCode: String) {
+        if (snCode.isNotBlank()) appReadySnCode = snCode
+    }
+
+    /** App 释放连接时注销；传 snCode 时只注销自己那台，防误清后来者。 */
+    fun clearAppConnection(snCode: String? = null) {
+        if (snCode == null || appReadySnCode == snCode) appReadySnCode = null
+    }
+
+    /** App 是否正握着这台设备的 ready 连接（探活应跳过、别抢）。 */
+    fun appHoldsReadyConnection(snCode: String): Boolean =
+        snCode.isNotBlank() && appReadySnCode == snCode
 
     private var holder: String? = null
     private var holderTag: String = ""

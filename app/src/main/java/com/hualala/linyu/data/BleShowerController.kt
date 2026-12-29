@@ -278,7 +278,7 @@ object BleShowerController {
                     // 下次开启先重试上报，不能清掉后让预扣一直挂着无人重试。
                     if (pending.session.consumeDate.isNotBlank()) {
                         AppLogger.i("蓝牙待确认订单回空闲，补报失败释放预扣：sn=$snCode")
-                        if (!reportFail(loginCode, telephone, pending.session)) {
+                        if (!reportFailOrGiveUp(loginCode, telephone, pending)) {
                             return OpenOutcome.Failed("上次预扣释放未确认，请稍后重试")
                         }
                     }
@@ -459,7 +459,7 @@ object BleShowerController {
                         // 没确认上报成功就保留 pending 并中止本次开启——
                         // 继续走下去新 pending 会覆盖旧的，预扣就再没人重试释放。
                         if (!uploadedPendingRecord && p.session.consumeDate.isNotBlank() &&
-                            !reportFail(loginCode, telephone, p.session)
+                            !reportFailOrGiveUp(loginCode, telephone, p)
                         ) {
                             return OpenOutcome.Failed("上次预扣释放未确认，请稍后重试")
                         }
@@ -483,7 +483,7 @@ object BleShowerController {
             if (forceReplace && st.state == 0) {
                 pending?.let { p ->
                     if (p.session.consumeDate.isNotBlank() &&
-                        !reportFail(loginCode, telephone, p.session)
+                        !reportFailOrGiveUp(loginCode, telephone, p)
                     ) {
                         return OpenOutcome.Failed("上次预扣释放未确认，请稍后重试")
                     }
@@ -779,6 +779,31 @@ object BleShowerController {
      *         false = 没确认，调用方必须保留 pending 下次重试，不能清掉。
      *         本方法不抛出（协程取消除外）。
      */
+    /**
+     * 带逃生口的失败上报：服务端持久拒绝时不能把这台设备永久锁死。
+     * 每次未确认都把尝试次数持久化进 pending；满次数或超 TTL 后
+     * 降级记日志并返回 true 放行（调用方随即清 pending 继续开阀）。
+     */
+    private suspend fun reportFailOrGiveUp(
+        loginCode: String,
+        telephone: String,
+        pending: PendingBleOpen
+    ): Boolean {
+        if (pending.shouldGiveUpFailReport(System.currentTimeMillis())) {
+            AppLogger.w(
+                "失败上报已放弃（尝试 ${pending.failReportAttempts} 次，" +
+                    "pending 自 ${pending.startedAt}）：降级放行，避免设备被永久锁死"
+            )
+            return true
+        }
+        if (reportFail(loginCode, telephone, pending.session)) return true
+        val bumped = pending.copy(failReportAttempts = pending.failReportAttempts + 1)
+        if (!PrefsHelper.savePendingBleOpen(bumped)) {
+            AppLogger.w("失败上报尝试次数保存失败，下次仍按旧次数重试")
+        }
+        return false
+    }
+
     private suspend fun reportFail(loginCode: String, telephone: String, session: Session): Boolean {
         if (session.consumeDate.isBlank()) {
             AppLogger.w("跳过失败上报：没有 consumeDate（开阀时就没拿到）")

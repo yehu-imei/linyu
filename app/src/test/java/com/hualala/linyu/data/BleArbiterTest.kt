@@ -2,10 +2,33 @@ package com.hualala.linyu.data
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class BleArbiterTest {
+
+    @Test fun probeGateOnlyBlocksDeviceAppActuallyHolds() {
+        // App merely being alive (e.g. backgrounded) must not block the
+        // watchdog probe; only a ready connection for that device does.
+        BleArbiter.appAlive = true
+        BleArbiter.clearAppConnection()
+        try {
+            assertFalse(BleArbiter.appHoldsReadyConnection("SN-A"))
+            BleArbiter.markAppConnectionReady("SN-A")
+            assertTrue(BleArbiter.appHoldsReadyConnection("SN-A"))
+            assertFalse(BleArbiter.appHoldsReadyConnection("SN-B"))
+            // Releasing a different device must not clear this one.
+            BleArbiter.clearAppConnection("SN-B")
+            assertTrue(BleArbiter.appHoldsReadyConnection("SN-A"))
+            BleArbiter.clearAppConnection("SN-A")
+            assertFalse(BleArbiter.appHoldsReadyConnection("SN-A"))
+        } finally {
+            BleArbiter.appAlive = false
+            BleArbiter.clearAppConnection()
+        }
+    }
 
     @Test fun staleTokenDoesNotReleaseLaterHolder() {
         val first = BleArbiter.begin("SN-A", "app")
