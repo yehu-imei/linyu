@@ -1,6 +1,8 @@
 package com.hualala.linyu.api
 
+import com.hualala.linyu.data.ownedOrderNo
 import com.hualala.linyu.model.BillItem
+import com.hualala.linyu.model.OrderStatus
 import com.hualala.linyu.model.WalletData
 import java.io.IOException
 import org.junit.Assert.assertEquals
@@ -54,6 +56,44 @@ class SafeApiTest {
         )) {
             assertThrows(IOException::class.java) { parse(body, WalletData::class.java) }
         }
+    }
+
+    @Test
+    fun `missing success with error info is a failure that keeps its message`() {
+        val byMessage = parse(
+            """{"errorMessage":"账户异常，请检查账户信息","data":{"money":"1"}}""",
+            WalletData::class.java
+        )
+        assertFalse(byMessage.success)
+        assertEquals("账户异常，请检查账户信息", byMessage.displayMessage)
+
+        val byCode = parse(
+            """{"success":null,"errorCode":307,"msg":"已有订单"}""",
+            WalletData::class.java
+        )
+        assertFalse(byCode.success)
+        assertEquals(307, byCode.errorCode)
+        assertEquals("已有订单", byCode.displayMessage)
+
+        val ble = parseBleUploadResponse(
+            """{"errorCode":170,"errorMessage":"签名错误","data":{"upMoney":120}}"""
+        )
+        assertFalse(ble.success)
+        assertEquals("签名错误", ble.displayMessage)
+        assertEquals(120, ble.data?.upMoney)
+    }
+
+    @Test
+    fun `failure response still parses data so 307 recovery keeps the order`() {
+        // 307 carries the existing order in data; dropping it made the
+        // owned-order recovery path unreachable.
+        val conflict = parse(
+            """{"success":false,"errorCode":307,"errorMessage":"已有订单",
+                "data":{"orderNo":"ORD-1","snCode":"SN1","isOwner":true}}""",
+            OrderStatus::class.java
+        )
+        assertFalse(conflict.success)
+        assertEquals("ORD-1", conflict.ownedOrderNo("SN1"))
     }
 
     @Test

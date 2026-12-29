@@ -104,7 +104,9 @@ object BalanceEstimator {
 
     private fun billEntries(bills: List<BillItem>): List<Pair<Long, Double>> =
         bills.map {
-            billTimeMs(it.consumeBillDTO.consumeDate) to
+            // consumeDate 坏掉时退到 dealDate/createTime 估算，
+            // 原字段不回写（见 BillHistoryCache.effectiveTimeMs）。
+            BillHistoryCache.effectiveTimeMs(it.consumeBillDTO) to
                 (it.consumeBillDTO.consumeMoney?.toDoubleOrNull() ?: 0.0)
         }
 

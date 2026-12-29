@@ -46,6 +46,7 @@ fun LogViewerDialog(onDismiss: () -> Unit) {
     val density = LocalDensity.current
     val scope = rememberCoroutineScope()
     var exporting by remember { mutableStateOf(false) }
+    var clearing by remember { mutableStateOf(false) }
     // 弹窗关掉后异步导出不能再把分享面板拉起来
     val alive = remember { mutableStateOf(true) }
     DisposableEffect(Unit) {
@@ -146,19 +147,28 @@ fun LogViewerDialog(onDismiss: () -> Unit) {
                     horizontalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
                     OutlinedButton(
-                        // clear() 会 flush 并等文件锁，放 IO 线程免得主线程冻结
+                        // clear() 会 flush 并等文件锁，放 IO 线程免得主线程冻结。
+                        // 清空与导出互斥：导出读尾部时清空会导出空/半截文件，
+                        // 清空后导出又会把刚清掉的日志分享出去。
                         onClick = {
+                            if (clearing || exporting) return@OutlinedButton
+                            clearing = true
                             scope.launch {
-                                withContext(Dispatchers.IO) { AppLogger.clear() }
-                                if (alive.value) logs = emptyList()
+                                try {
+                                    withContext(Dispatchers.IO) { AppLogger.clear() }
+                                    if (alive.value) logs = emptyList()
+                                } finally {
+                                    clearing = false
+                                }
                             }
                         },
+                        enabled = !clearing && !exporting,
                         modifier = Modifier.weight(1f),
                         shape = RoundedCornerShape(12.dp)
                     ) { Text("清空") }
                     Button(
                         onClick = {
-                            if (exporting) return@Button
+                            if (exporting || clearing) return@Button
                             exporting = true
                             scope.launch {
                                 try {
@@ -171,7 +181,7 @@ fun LogViewerDialog(onDismiss: () -> Unit) {
                                 }
                             }
                         },
-                        enabled = !exporting,
+                        enabled = !exporting && !clearing,
                         modifier = Modifier.weight(1f),
                         shape = RoundedCornerShape(12.dp),
                         colors = ButtonDefaults.buttonColors(containerColor = AppColors.Accent)

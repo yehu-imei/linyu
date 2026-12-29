@@ -61,32 +61,37 @@ class MqttManager(
         // 换号/重连时先收掉旧客户端（在锁外，Paho 的 disconnect 可能阻塞）
         closeQuietly(staleClient)
 
-        val client = MqttAndroidClient(context, serverUri, MqttClient.generateClientId())
-        val superseded = synchronized(lock) {
-            if (gen != generation) true else {
-                mqttClient = client
-                false
-            }
-        }
-        if (superseded) {
-            // 建客户端期间已被 disconnect/新一轮 connect 取代
-            closeQuietly(client)
-            return
-        }
-
-        val options = MqttConnectOptions().apply {
-            isAutomaticReconnect = false
-            isCleanSession = true
-            connectionTimeout = 5
-            keepAliveInterval = 10
-        }
-
+        // 构造 / setCallback / connect 全纳入 try：以前构造在 try 外、
+        // catch 只认 MqttException，运行时异常会让 connecting/activePhone
+        // 永久卡住，这个号再也连不上。
+        var client: MqttAndroidClient? = null
         try {
+            val created = MqttAndroidClient(context, serverUri, MqttClient.generateClientId())
+            client = created
+            val superseded = synchronized(lock) {
+                if (gen != generation) true else {
+                    mqttClient = created
+                    false
+                }
+            }
+            if (superseded) {
+                // 建客户端期间已被 disconnect/新一轮 connect 取代
+                closeQuietly(created)
+                return
+            }
+
+            val options = MqttConnectOptions().apply {
+                isAutomaticReconnect = false
+                isCleanSession = true
+                connectionTimeout = 5
+                keepAliveInterval = 10
+            }
+
             // 回调先于 connect 注册，免得连接刚建立就丢 connectionLost/消息
-            client.setCallback(object : MqttCallback {
+            created.setCallback(object : MqttCallback {
                 override fun connectionLost(cause: Throwable?) {
                     synchronized(lock) {
-                        if (gen == generation && mqttClient === client) {
+                        if (gen == generation && mqttClient === created) {
                             isConnected = false
                             connecting = false
                         }
@@ -96,7 +101,7 @@ class MqttManager(
                 override fun messageArrived(topic: String?, message: MqttMessage?) {
                     // 旧代次（旧账号 topic）的迟到消息不能喂给当前会话
                     val current = synchronized(lock) {
-                        gen == generation && mqttClient === client
+                        gen == generation && mqttClient === created
                     }
                     if (current) message?.let { onMessageReceived(String(it.payload)) }
                 }
@@ -104,10 +109,10 @@ class MqttManager(
                 override fun deliveryComplete(token: IMqttDeliveryToken?) {}
             })
 
-            client.connect(options, null, object : IMqttActionListener {
+            created.connect(options, null, object : IMqttActionListener {
                 override fun onSuccess(asyncActionToken: IMqttToken?) {
                     val current = synchronized(lock) {
-                        if (gen == generation && mqttClient === client) {
+                        if (gen == generation && mqttClient === created) {
                             connecting = false
                             isConnected = true
                             true
@@ -116,21 +121,21 @@ class MqttManager(
                     if (!current) {
                         // disconnect/换号之后迟到的成功：只收尾自己，
                         // 不订阅、不置状态、不通知上层
-                        closeQuietly(client)
+                        closeQuietly(created)
                         return
                     }
-                    subscribe(client, "app_downRate_$phone")
-                    subscribe(client, "app_shutdownOrder_$phone")
-                    subscribe(client, "app_uploadData_$phone")
+                    subscribe(created, "app_downRate_$phone")
+                    subscribe(created, "app_shutdownOrder_$phone")
+                    subscribe(created, "app_uploadData_$phone")
                     // 订阅期间若已被 disconnect/取代，不再通知上层「已连上」
-                    if (synchronized(lock) { gen == generation && mqttClient === client }) {
+                    if (synchronized(lock) { gen == generation && mqttClient === created }) {
                         onConnected?.invoke()
                     }
                 }
 
                 override fun onFailure(asyncActionToken: IMqttToken?, exception: Throwable?) {
                     val current = synchronized(lock) {
-                        if (gen == generation && mqttClient === client) {
+                        if (gen == generation && mqttClient === created) {
                             connecting = false
                             isConnected = false
                             activePhone = null
@@ -138,12 +143,12 @@ class MqttManager(
                             true
                         } else false
                     }
-                    closeQuietly(client)
+                    closeQuietly(created)
                     // 迟到的失败不能把新一轮连接的状态清掉，也不能误报「已就绪」
                     if (current) onConnected?.invoke() // still proceed — HTTP polling fallback
                 }
             })
-        } catch (e: MqttException) {
+        } catch (e: Exception) {
             val current = synchronized(lock) {
                 if (gen == generation && mqttClient === client) {
                     connecting = false

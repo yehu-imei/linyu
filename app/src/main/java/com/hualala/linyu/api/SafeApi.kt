@@ -72,12 +72,14 @@ private suspend fun Call<ResponseBody>.awaitString(): String {
  * - 根节点不是 JSON 对象（空体、HTML、数组、null、坏 JSON）→ [IOException]，
  *   和网络失败走同一条失败路径；
  * - `success` 只认布尔、字符串 "true"/"false"、数字 1/0。缺失、为 null 或
- *   其它任何值都无法判定成败 → [IOException]，绝不猜成成功；
- * - `errorCode` 认数字和数字字符串，解析不了按 0（成败已由 success 决定，
- *   错误码只是诊断信息，不值得为它把整个响应打掉）；
+ *   其它任何值时，若同时带 errorMessage / msg 或非零 errorCode，按失败
+ *   保留文案（服务端已经把话说清了，抛 IOException 只会把文案丢掉）；
+ *   全无信息才抛 [IOException]，绝不猜成成功；
+ * - `errorCode` 认数字和数字字符串，解析不了按 0；
  * - `errorMessage` / `msg` 只认基本类型，对象/数组/null 一律当没有；
- * - 失败响应不解析 `data`：失败时 data 里的东西不可信，解析它反而可能把
- *   服务端已经给出的 errorMessage 顶掉。
+ * - 失败响应也尝试解析 `data`：307「已有订单」这类失败里 data 带的
+ *   orderNo/isOwner 正是恢复流程要的，丢掉就永远恢复不了。data 解析
+ *   失败时置 null 并保留 errorMessage，不顶掉服务端的原话。
  */
 private class Envelope(
     val root: JsonObject,
@@ -101,33 +103,42 @@ private fun parseEnvelope(json: String): Envelope {
         throw IOException("Response is not a JSON object")
     }
     val obj = root.asJsonObject
+    val errorCode = parseErrorCode(obj.get("errorCode"))
+    val errorMessage = parseMessage(obj.get("errorMessage"))
+    val msg = parseMessage(obj.get("msg"))
+    val hasFailureInfo = errorCode != 0 ||
+        !errorMessage.isNullOrBlank() || !msg.isNullOrBlank()
     return Envelope(
         root = obj,
-        success = parseSuccess(obj.get("success")),
-        errorCode = parseErrorCode(obj.get("errorCode")),
-        errorMessage = parseMessage(obj.get("errorMessage")),
-        msg = parseMessage(obj.get("msg"))
+        success = parseSuccess(obj.get("success"), hasFailureInfo),
+        errorCode = errorCode,
+        errorMessage = errorMessage,
+        msg = msg
     )
 }
 
-private fun parseSuccess(element: JsonElement?): Boolean {
-    if (element == null || !element.isJsonPrimitive) {
-        throw IOException("Response success field is missing or not a primitive")
+private fun parseSuccess(element: JsonElement?, hasFailureInfo: Boolean): Boolean {
+    fun unparseable(): Boolean {
+        // success 判定不了、但服务端给了错误码/文案：按失败保留文案，
+        // 比抛 IOException 把原话丢掉、让上层只能报「网络异常」强。
+        if (hasFailureInfo) return false
+        throw IOException("Response success field is missing or not parseable")
     }
+    if (element == null || !element.isJsonPrimitive) return unparseable()
     val primitive = element.asJsonPrimitive
     return when {
         primitive.isBoolean -> primitive.asBoolean
         primitive.isString -> when (primitive.asString.trim().lowercase()) {
             "true" -> true
             "false" -> false
-            else -> throw IOException("Response success field is not parseable")
+            else -> unparseable()
         }
         primitive.isNumber -> when (primitive.asString.trim().toDoubleOrNull()) {
             1.0 -> true
             0.0 -> false
-            else -> throw IOException("Response success field is not parseable")
+            else -> unparseable()
         }
-        else -> throw IOException("Response success field is not parseable")
+        else -> unparseable()
     }
 }
 
@@ -143,11 +154,16 @@ private fun parseMessage(element: JsonElement?): String? =
 internal fun <T> parse(json: String, dataClass: Class<T>): BaseResponse<T> {
     val envelope = parseEnvelope(json)
     val dataElement = envelope.root.get("data")
-    val data: T? = if (envelope.success && dataElement != null && !dataElement.isJsonNull) {
+    val data: T? = if (dataElement != null && !dataElement.isJsonNull) {
         try {
             gson.fromJson(dataElement, dataClass)
         } catch (e: JsonParseException) {
-            throw IOException("Response data field is not parseable", e)
+            // 成功响应 data 坏了是真异常；失败响应 data 坏了只置 null，
+            // errorMessage 还在，不能让解析异常把服务端的原话顶掉。
+            if (envelope.success) {
+                throw IOException("Response data field is not parseable", e)
+            }
+            null
         }
     } else null
     return envelope.response(data)
@@ -161,20 +177,28 @@ internal fun <T> parseList(
     val envelope = parseEnvelope(json)
     val dataElement = envelope.root.get("data")
     val data: List<T>? = when {
-        !envelope.success || dataElement == null || dataElement.isJsonNull -> null
-        !dataElement.isJsonArray -> throw IOException("Response data field is not a JSON array")
+        dataElement == null || dataElement.isJsonNull -> null
+        !dataElement.isJsonArray ->
+            if (envelope.success) {
+                throw IOException("Response data field is not a JSON array")
+            } else null
         else -> {
             val result = mutableListOf<T>()
+            var malformed = false
             for (item in dataElement.asJsonArray) {
                 if (item.isJsonNull || !include(item)) continue
                 val parsed = try {
                     gson.fromJson(item, elementClass)
                 } catch (e: JsonParseException) {
-                    throw IOException("Response data item is not parseable", e)
+                    if (envelope.success) {
+                        throw IOException("Response data item is not parseable", e)
+                    }
+                    malformed = true
+                    null
                 }
                 if (parsed != null) result.add(parsed)
             }
-            result
+            if (malformed) null else result
         }
     }
     return envelope.response(data)
@@ -446,7 +470,7 @@ suspend fun QzxyService.bluetoothRateOrderSafe(
 internal fun parseBleUploadResponse(json: String): BaseResponse<BleUploadData> {
     val envelope = parseEnvelope(json)
     val dataElement = envelope.root.get("data")
-    val data = if (envelope.success && dataElement != null && dataElement.isJsonObject) {
+    val data = if (dataElement != null && dataElement.isJsonObject) {
         val d = dataElement.asJsonObject
         fun str(vararg keys: String): String? = keys.firstNotNullOfOrNull { k ->
             d.get(k)?.takeIf { !it.isJsonNull && it.isJsonPrimitive }?.asString
