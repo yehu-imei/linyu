@@ -102,8 +102,41 @@ class AppLoggerMaskingTest {
         )
         assertFalse(line.contains("202410101080040"))
         assertFalse(line.contains("张三"))
-        assertFalse(line.contains("119.64,29.06"))
+        // 经纬度必须分别断言：只断言整串 "119.64,29.06" 不存在的话，
+        // 只遮经度、纬度原样保留的旧实现也能蒙混过关。
+        assertFalse(line.contains("119.64"))
+        assertFalse(line.contains("29.06"))
         assertTrue(line.contains("热水表-320房"))
+        assertTrue(line.contains("306"))
+    }
+
+    @Test
+    fun `comma inside a form value does not leak the second half`() {
+        val line = masked("coordinates=119.64,29.06&project=4375")
+        assertTrue(line.contains("coordinates=***"))
+        assertFalse(line.contains("119.64"))
+        assertFalse(line.contains("29.06"))
+        assertTrue(line.contains("project=4375"))
+    }
+
+    @Test
+    fun `space inside a quoted or plain name does not leak the second half`() {
+        val quoted = masked("""{"studentName":"John Smith","errorCode":306}""")
+        assertFalse(quoted.contains("John"))
+        assertFalse(quoted.contains("Smith"))
+        assertTrue(quoted.contains("306"))
+
+        val plain = masked("studentName=John Smith project=4375")
+        assertFalse(plain.contains("John"))
+        assertFalse(plain.contains("Smith"))
+        assertTrue(plain.contains("project=4375"))
+    }
+
+    @Test
+    fun `comma between json fields is a separator not part of the value`() {
+        val line = masked("""{"userId":991234,"errorCode":306}""")
+        assertFalse(line.contains("991234"))
+        assertTrue(line.contains("errorCode"))
         assertTrue(line.contains("306"))
     }
 

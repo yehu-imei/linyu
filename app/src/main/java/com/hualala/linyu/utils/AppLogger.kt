@@ -151,12 +151,24 @@ object AppLogger {
         // `useCode`（使用码）单独列出：它是能在物理键盘上开阀的凭证，属于该保护的。
         // `userId` / `accountId` / `studentName` / `name` / `studentNumber` / `idCardNumber` / `coordinates`
         // 等个人身份与位置字段一律打码；`name` 与 `code` 前加 `(?<![A-Za-z])`，避免误伤 `deviceName` / `snCode` / `errorCode`。
+        //
+        // ⚠️ 值部分不能只匹配到第一个逗号/空格为止。旧写法 `[^\"'&\\s,}]+` 遇到
+        // `"coordinates":"119.64,29.06"` 只吃掉经度，纬度 `29.06` 原样留在导出日志里；
+        // 带空格的姓名同理只遮一半。所以分三种情况吃完整值：
+        // 1. 带引号（JSON）：整段引号内容（含逗号/空格/转义）一次吃完；
+        // 2. 无引号（form / 纯文本）：逗号或空格后的续段也算值的一部分
+        //    （如 `coordinates=119.64,29.06&...`、`studentName=John Smith ...`），
+        //    但续段若是下一个 `key=` / `key:` 赋值就停下，避免把 `project=` /
+        //    `errorCode=` 这类排查线索一起吞掉；续段只认空格/制表符、不跨行，
+        //    免得把后面几行的堆栈也遮掉。
         r = r.replace(
             Regex(
                 "(?i)(password|oldPassword|loginCode|secret|telPhone|telephone|newTelephone|smsCode|useCode" +
                     "|userId|accountId|signature|token|authorization|studentName|realName|studentNumber" +
                     "|idCardNumber|cardNumber|coordinates|(?<![A-Za-z])name|(?<![A-Za-z])code)" +
-                    "[\"']?\\s*[:=]\\s*[\"']?([^\"'&\\s,}]+)"
+                    "[\"']?\\s*[:=]\\s*(?:\"(?:\\\\.|[^\"\\\\])*\"|'(?:\\\\.|[^'\\\\])*'|" +
+                    "[^\"'&\\s,}]+(?:(?:,[ \\t]*|[ \\t]+)" +
+                    "(?![\\[(]?[A-Za-z_][A-Za-z0-9_]*[ \\t]*[:=])[^\"'&\\s,}]+)*)"
             )
         ) { m -> "${m.groupValues[1]}=***" }
         return r
