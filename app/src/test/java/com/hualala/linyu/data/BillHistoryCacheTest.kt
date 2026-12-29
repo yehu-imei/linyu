@@ -66,6 +66,24 @@ class BillHistoryCacheTest {
     }
 
     @Test
+    fun `first parseable date wins and unparseable rows are dropped`() {
+        val raw = BillHistoryCache.decode("""[
+            {"consumeBillDTO":{"consumeDate":"garbage","dealDate":"2026-11-10 09:00:00.5",
+                               "createTime":"2026-11-09 09:00:00","consumeMoney":"1.20"}},
+            {"consumeBillDTO":{"consumeDate":"","dealDate":null,
+                               "createTime":"2026-11-08 09:00:00","consumeMoney":"0.50"}},
+            {"consumeBillDTO":{"consumeDate":"garbage","consumeMoney":"9.99"}},
+            {"consumeBillDTO":null},
+            null
+        ]""")
+        val rows = BillHistoryCache.fromProject(raw, drinkingAccount)
+        assertEquals(
+            listOf("2026-11-10 09:00:00.5", "2026-11-08 09:00:00"),
+            rows.map { it.consumeBillDTO.consumeDate }
+        )
+    }
+
+    @Test
     fun `ignore non-consumption rows and preserve the fallback device description`() {
         val raw = BillHistoryCache.decode("""[
             {"rechargeBillDTO":{"consumeDate":"2026-11-10 09:00:00"}},

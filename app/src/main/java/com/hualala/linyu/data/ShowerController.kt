@@ -728,7 +728,7 @@ object ShowerController {
         snCode = snCode,
         orderNo = orderNo,
         deviceName = device?.displayName ?: PrefsHelper.lastDeviceName,
-        deviceMac = device?.macAddress ?: PrefsHelper.lastDeviceMac,
+        deviceMac = device?.macAddress?.takeIf { it.isNotBlank() } ?: PrefsHelper.lastDeviceMac,
         deviceEmoji = device?.typeEmoji ?: PrefsHelper.lastDeviceEmoji,
         preDeduct = device?.withholdMoney ?: PrefsHelper.lastDeviceWithholdMoney.toDouble(),
         projectId = context?.projectId,
@@ -781,9 +781,9 @@ object ShowerController {
         if (device == null) return
         ProjectAuthRepository.rememberDevice(device)
         PrefsHelper.lastDeviceName = device.displayName
-        PrefsHelper.lastDeviceRawName = device.deviceName
-        PrefsHelper.lastDeviceMac = device.macAddress
-        PrefsHelper.lastDeviceSnCode = device.snCode
+        PrefsHelper.lastDeviceRawName = device.deviceName.orEmpty()
+        PrefsHelper.lastDeviceMac = device.macAddress.orEmpty()
+        PrefsHelper.lastDeviceSnCode = device.snCode.orEmpty()
         PrefsHelper.lastDeviceEmoji = device.typeEmoji
         // 小组件副标题要显示「卫生间热水器」这类类型说明
         PrefsHelper.lastDeviceTypeName = device.typeLabel

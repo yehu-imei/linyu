@@ -332,8 +332,8 @@ fun MainScreen(
     if (viewModel.showDeviceDetail) {
         viewModel.selectedDevice?.let { device ->
             val favorite = viewModel.favoriteFor(device)
-            val active = viewModel.isDeviceActive(device.snCode)
-            val restoreTarget = if (active) ShowerOrderTarget.capture(device.snCode) else null
+            val active = viewModel.isDeviceActive(device.snCode.orEmpty())
+            val restoreTarget = if (active) ShowerOrderTarget.capture(device.snCode.orEmpty()) else null
             DeviceDetailDialog(device, active, viewModel.isOwner,
                 onDismiss = { viewModel.showDeviceDetail = false },
                 onConfirm = {
@@ -343,13 +343,13 @@ fun MainScreen(
                 // 蓝牙表在部分项目拿不到订单号，恢复用水会被挡在用水页之外；
                 // 允许从首页直接把阀关掉，避免用户被卡在「进不去也停不了」。
                 onStop = if (active && viewModel.isOwner &&
-                    (device.needsBluetoothControl || PrefsHelper.isBleDevice(device.snCode))
+                    (device.needsBluetoothControl || PrefsHelper.isBleDevice(device.snCode.orEmpty()))
                 ) {
-                    { viewModel.stopDeviceFromHome(device.snCode, true) }
+                    { viewModel.stopDeviceFromHome(device.snCode.orEmpty(), true) }
                 } else null,
                 // 「结束并开始」仅对蓝牙表开放，绝不触碰 4G 云端表。
                 onForceStart = if (InstalledPlugins.isInstalled(InstalledPlugins.BLE_IGNORE_OCCUPIED) &&
-                    (device.needsBluetoothControl || PrefsHelper.isBleDevice(device.snCode)) &&
+                    (device.needsBluetoothControl || PrefsHelper.isBleDevice(device.snCode.orEmpty())) &&
                     active && !viewModel.isOwner
                 ) {
                     { viewModel.startShower(phone, forceReplace = true) }
@@ -357,7 +357,7 @@ fun MainScreen(
                 isFavorite = favorite != null,
                 onFavorite = {
                     if (favorite != null) viewModel.removeFavorite(favorite.key)
-                    else viewModel.addFavorite(device.macAddress, device)
+                    else viewModel.addFavorite(device.macAddress.orEmpty(), device)
                 })
         }
     }
@@ -649,7 +649,7 @@ private fun LazyListScope.favoriteDeviceItems(viewModel: MainViewModel, editing:
     itemsIndexed(favorites, key = { _, favorite -> "favorite:${favorite.key}" }) { index, favorite ->
         val info = favorite.device
         HomeDeviceCard(
-            info.displayName, info.macAddress, info.typeEmoji,
+            info.displayName, info.macAddress.orEmpty(), info.typeEmoji,
             modifier = Modifier.alpha(if (visible) 1f else 0.45f),
             onClick = if (editing) null else { { viewModel.openFavorite(favorite) } }
         ) {

@@ -162,8 +162,10 @@ object BleShowerController {
         if (loginCode.isEmpty() || telephone.isEmpty()) {
             return OpenOutcome.Failed("登录信息不完整，请重新登录")
         }
+        val snCode = device.snCode?.takeIf { it.isNotBlank() }
+            ?: return OpenOutcome.Failed("设备信息不完整，请刷新后重试")
         val login = NetworkModule.session()
-        val context = try { ProjectAuthRepository.forDevice(device.snCode, device) }
+        val context = try { ProjectAuthRepository.forDevice(snCode, device) }
         catch (e: kotlinx.coroutines.CancellationException) { throw e }
         catch (e: Exception) { return OpenOutcome.Failed(e.message ?: "设备账户不可用") }
         if (context.loginCode != loginCode || context.telephone != telephone) {
@@ -177,7 +179,7 @@ object BleShowerController {
         // 而 BLE 侧 `getRemoteDevice()` 要的是**带冒号**的，那个转换在
         // [BleController.connect] 内部做（只有那一层知道系统的要求）。
         // 两边要求相反，别在这里"统一"成一种。
-        val mac = (device.realMac?.takeIf { it.isNotBlank() } ?: device.macAddress)
+        val mac = (device.realMac?.takeIf { it.isNotBlank() } ?: device.macAddress.orEmpty())
             .replace(":", "")
             .replace("-", "")
             .uppercase()
@@ -199,7 +201,7 @@ object BleShowerController {
         //
         // [Session.mac] 也必须存连接地址：断开后重连（`ble.connect(session.mac)`）用它。
         val connectAddress = device.realMac?.takeIf { it.isNotBlank() }
-            ?: MacFormat.connectAddressFor(device.macAddress)
+            ?: MacFormat.connectAddressFor(device.macAddress.orEmpty())
 
         // ① 连接
         AppLogger.i("蓝牙开阀：连接 $connectAddress")
@@ -220,7 +222,7 @@ object BleShowerController {
             ProjectAuthRepository.requireCurrent(login)
             suspend fun queryCurrentOrder(): com.hualala.linyu.model.BaseResponse<com.hualala.linyu.model.OrderStatus>? {
                 val response = try {
-                    NetworkModule.apiService.queryUsingSafe(snCode = device.snCode, auth = context.fields())
+                    NetworkModule.apiService.queryUsingSafe(snCode = snCode, auth = context.fields())
                 } catch (e: kotlinx.coroutines.CancellationException) {
                     throw e
                 } catch (_: Exception) { null }
@@ -230,7 +232,7 @@ object BleShowerController {
 
             if (restoreTarget != null) {
                 val original = restoreTarget.currentOrder()
-                    ?.takeIf { it.snCode == device.snCode }
+                    ?.takeIf { it.snCode == snCode }
                     ?: return OpenOutcome.Failed("原订单无法确认，请核对设备")
                 if (st.state == 0) {
                     ble.disconnect()
@@ -246,7 +248,7 @@ object BleShowerController {
                     // 服务端能确认「当前使用中的订单」时，要求它就是本地这一条；确认不了
                     // （部分项目 queryUsing 对正在出水的表返回 data=null）时按本地记录恢复，
                     // 否则订单号没下发时用户永远进不了用水页，也就没法关阀。
-                    val confirmedOrderNo = queryCurrentOrder()?.ownedOrderNo(device.snCode)
+                    val confirmedOrderNo = queryCurrentOrder()?.ownedOrderNo(snCode)
                     if (confirmedOrderNo != null && original.orderNo.isNotBlank() &&
                         confirmedOrderNo != original.orderNo
                     ) {
@@ -258,20 +260,20 @@ object BleShowerController {
                     }
                     AppLogger.i("蓝牙恢复用水：orderNo=${original.orderNo.ifBlank { "服务端未返回" }}")
                     return OpenOutcome.Resumed(Session(
-                        device.snCode, connectAddress, st.protocolType, st.randomNumber, "", original.orderNo,
+                        snCode, connectAddress, st.protocolType, st.randomNumber, "", original.orderNo,
                         context.projectId, context.accountId, login.owner
                     ))
                 }
             }
 
-            var pending = PrefsHelper.pendingBleOpen(login.owner, device.snCode)
+            var pending = PrefsHelper.pendingBleOpen(login.owner, snCode)
             if (pending != null && !forceReplace) {
-                if (!pending.matchesDevice(login.owner, context, device.snCode, connectAddress)) {
+                if (!pending.matchesDevice(login.owner, context, snCode, connectAddress)) {
                     return OpenOutcome.Unconfirmed("上次开启的设备信息已变化，请核对设备")
                 }
                 if (st.state == 0) {
                     if (pending.session.consumeDate.isNotBlank()) {
-                        AppLogger.i("蓝牙待确认订单回空闲，补报失败释放预扣：sn=${device.snCode}")
+                        AppLogger.i("蓝牙待确认订单回空闲，补报失败释放预扣：sn=$snCode")
                         reportFail(loginCode, telephone, pending.session)
                     }
                     PrefsHelper.clearPendingBleOpen(pending)
@@ -280,7 +282,7 @@ object BleShowerController {
                 if (st.state == 1 && pending.session.orderNo.isNotBlank()) {
                     val order = queryCurrentOrder()
                     if (order != null && pending.identifiesRunningOrder(st.state, order)) {
-                        ShowerController.ensureActiveOrder(device.snCode, pending.session.orderNo, device,
+                        ShowerController.ensureActiveOrder(snCode, pending.session.orderNo, device,
                             newOrderStartedAtMs = pending.startedAt)
                         PrefsHelper.clearPendingBleOpen(pending)
                         return OpenOutcome.Resumed(pending.session.copy(
@@ -340,7 +342,7 @@ object BleShowerController {
 
             // state != 0 说明设备不是空闲
             if (st.state != 0) {
-                if (!forceReplace && ShowerController.isRunning(device.snCode) &&
+                if (!forceReplace && ShowerController.isRunning(snCode) &&
                     st.state != STATE_PENDING_SETTLE && st.state != STATE_PENDING_SETTLE_ALT
                 ) {
                     // 本地有这台设备的活跃订单 → 是「恢复」场景：上一次没关干净 / App 被杀过，
@@ -349,12 +351,12 @@ object BleShowerController {
                     AppLogger.i("蓝牙设备已在用水（state=${st.state}），判定为恢复，直接进入使用页")
                     return OpenOutcome.Resumed(
                         Session(
-                            snCode = device.snCode,
+                            snCode = snCode,
                             mac = connectAddress,
                             protocolType = st.protocolType,
                             randomNumber = st.randomNumber,
                             consumeDate = "",   // 恢复没重新走 rateOrder，拿不到；只有失败上报才用
-                            orderNo = ShowerController.activeOrderFor(device.snCode)?.orderNo ?: ""
+                            orderNo = ShowerController.activeOrderFor(snCode)?.orderNo ?: ""
                         )
                     )
                 }
@@ -504,7 +506,7 @@ object BleShowerController {
 
             // ④ 写入费率包——这一步真正开阀
             val session = Session(
-                snCode = device.snCode,
+                snCode = snCode,
                 mac = connectAddress,
                 protocolType = st.protocolType,
                 randomNumber = st.randomNumber,
@@ -531,7 +533,7 @@ object BleShowerController {
                 // ShowerWatchService，服务要读活跃订单构建「使用中」通知。
                 // 蓝牙路径以前漏了这一步（4G 路径在 openValve 里有），
                 // 服务拿到空列表直接 `first()` 崩溃，进程死掉、连接丢失、阀关不了。
-                ShowerController.ensureActiveOrder(device.snCode, session.orderNo, device,
+                ShowerController.ensureActiveOrder(snCode, session.orderNo, device,
                     newOrderStartedAtMs = pendingWrite.startedAt)
                 PrefsHelper.clearPendingBleOpen(pendingWrite)
                 OpenOutcome.Opened(session)

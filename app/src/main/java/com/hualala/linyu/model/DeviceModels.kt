@@ -4,9 +4,11 @@ import androidx.compose.ui.graphics.Color
 
 data class DeviceInfo(
     val deviceId: Int,
-    val deviceName: String,
-    val snCode: String,
-    val macAddress: String,
+    // ⚠️ 字符串字段一律可空：服务端没下发的字段 Gson 会塞 null，
+    // 声明成非空只是把 NPE 推迟到 contains/startsWith 的那一刻。
+    val deviceName: String? = null,
+    val snCode: String? = null,
+    val macAddress: String? = null,
     val withholdMoney: Double,
     val onlineStatusId: Int,
     // 服务器返回的设备大类（饮水机 = 5），用于精确识别；缺失时回退到名称判断
@@ -34,12 +36,7 @@ data class DeviceInfo(
     val projectId: Long? = null
 ) {
     internal val hasDeviceIdentity: Boolean
-        get() {
-            // Gson 可能给未下发的字段赋 null，即使 Kotlin 模型声明为非空。
-            val sn: String? = snCode
-            val mac: String? = macAddress
-            return !sn.isNullOrBlank() && !mac.isNullOrBlank()
-        }
+        get() = !snCode.isNullOrBlank() && !macAddress.isNullOrBlank()
 
     /**
      * 是否属于「只能靠手机蓝牙直连控制」的水表。
@@ -93,17 +90,19 @@ data class DeviceInfo(
      * 等于**每遇到一种新命名就要补一次白名单**——这是打地鼠，不是判据。
      * 所以这里改成：只要没有饮水机**独有**的特征词，就不算饮水机。
      */
-    val isDrinkingWater: Boolean get() =
-        // ① 服务端的大类字段是权威判据，优先信它
-        bigTypeId == 5 || bigTypeName?.contains("饮") == true ||
+    val isDrinkingWater: Boolean get() {
+        val name = deviceName.orEmpty()
+        return // ① 服务端的大类字段是权威判据，优先信它
+            bigTypeId == 5 || bigTypeName?.contains("饮") == true ||
             // ② 名称兜底：必须是饮水机独有的词。
             //    「饮水」「直饮」不会出现在淋浴设备上；
             //    「开水机 / 开水器」也是饮水机专用叫法。
-            deviceName.contains("饮水") || deviceName.contains("直饮") ||
-            deviceName.contains("开水机") || deviceName.contains("开水器") ||
+            name.contains("饮水") || name.contains("直饮") ||
+            name.contains("开水机") || name.contains("开水器") ||
             // ③ 「冷水」保留：淋浴设备不会叫这个名字
             //    （「直饮冷水」已被 ② 的「直饮」覆盖，这里是给只叫「冷水-xxx」的学校兜底）
-            deviceName.contains("冷水")
+            name.contains("冷水")
+    }
 
     /** 不按 smallTypeId 猜温度，不同项目的编号可能不同。优先使用明确的类型名称。 */
     val waterTemperature: String? get() {
@@ -113,7 +112,7 @@ data class DeviceInfo(
             name.contains("热水") || name.contains("开水") -> "热水"
             else -> null
         }
-        return classify(smallTypeName.orEmpty()) ?: classify(deviceName)
+        return classify(smallTypeName.orEmpty()) ?: classify(deviceName.orEmpty())
     }
 
     /** 饮水机是否明确出热水；不能将否直接理解成冷水。 */
@@ -123,13 +122,13 @@ data class DeviceInfo(
     /** 设备类型名称 */
     val typeName: String get() = when {
         isDrinkingWater -> "饮水机"
-        deviceName.startsWith("洗手台") -> "洗手台"
+        deviceName?.startsWith("洗手台") == true -> "洗手台"
         else -> "热水器"
     }
 
     val typeEmoji: String get() = when {
         isDrinkingWater -> when (waterTemperature) { "热水" -> "♨️"; "冷水" -> "❄️"; else -> "🚰" }
-        deviceName.startsWith("洗手台") -> "🪥"
+        deviceName?.startsWith("洗手台") == true -> "🪥"
         else -> "🚿"
     }
 
@@ -139,24 +138,26 @@ data class DeviceInfo(
      */
     val typeLabel: String get() = when {
         isDrinkingWater -> waterTemperature?.let { "直饮水机 · $it" } ?: "直饮水机"
-        deviceName.startsWith("洗手台") -> "洗手台热水器"
+        deviceName?.startsWith("洗手台") == true -> "洗手台热水器"
         else -> "卫生间热水器"
     }
 
     val typeColor: Color get() = when {
         isDrinkingWater -> Color(0xFF10B981) // 饮水机：绿色
-        deviceName.startsWith("洗手台") -> Color(0xFFFFCC80)
+        deviceName?.startsWith("洗手台") == true -> Color(0xFFFFCC80)
         else -> Color(0xFF2563EB)
     }
 
     val statusText: String get() = when {
         isDrinkingWater -> waterTemperature?.let { "正在接$it" } ?: "正在接水"
-        deviceName.startsWith("洗手台") -> "正在洗漱中"
+        deviceName?.startsWith("洗手台") == true -> "正在洗漱中"
         else -> "正在沐浴中"
     }
 
     companion object {
-        fun formatDeviceName(name: String): String {
+        fun formatDeviceName(name: String?): String {
+            // 没拿到设备名就显示空，绝不编一个名字出来冒充真实设备。
+            if (name.isNullOrBlank()) return ""
             val formatted = name
                 // 1. 必须先处理「热水器 / 热水表 / 热水变」——否则下面按"热水"开头的规则
                 //    会先吃掉"热水"，导致「热水表-xxx」被处理成「表 xxx」。
@@ -235,7 +236,8 @@ data class DeviceInfo(
          * 3. **这个函数必须是幂等的**：键过一遍还等于自己。绑定值存的就是键，
          *    筛选时会拿它再走一次 [inSameRoom]——不幂等就会自己筛掉自己。
          */
-        fun roomKey(name: String): String? {
+        fun roomKey(name: String?): String? {
+            if (name.isNullOrBlank()) return null
             var s = ROOM_PREFIX.replace(name, "")
             s = ROOM_SUFFIX.replace(s, "")
             s = s.removeSuffix("房")
@@ -260,7 +262,7 @@ data class DeviceInfo(
          * 取不出关键词（名字里只有类型词之类）时**放行**：宁可多显示几台，
          * 也不要因为一个怪名字把用户的设备全藏了。
          */
-        fun inSameRoom(boundKey: String, deviceName: String): Boolean {
+        fun inSameRoom(boundKey: String, deviceName: String?): Boolean {
             val bound = boundKey.trim()
             if (bound.isEmpty()) return true
             val key = roomKey(bound) ?: return true

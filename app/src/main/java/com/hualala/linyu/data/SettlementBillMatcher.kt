@@ -32,6 +32,6 @@ internal fun matchSettlementBill(
     if (fromMs <= 0 || deviceName.isBlank()) return null
     return bills.filter {
         it.consumeBillDTO.displayDesc == deviceName &&
-            BillDateParser.toEpochMillis(it.consumeBillDTO.consumeDate) in fromMs..untilMs
+            BillDateParser.toEpochMillis(it.consumeBillDTO.consumeDate.orEmpty()) in fromMs..untilMs
     }.singleOrNull()
 }

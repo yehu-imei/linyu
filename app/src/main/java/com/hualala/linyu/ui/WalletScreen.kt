@@ -107,6 +107,11 @@ fun WalletScreen(viewModel: MainViewModel) {
             BalanceEstimator.estimateManually(viewModel.balanceBills)
         } else null
     }
+    // 手动基线早于账单覆盖窗口（只加载最近三个月）时估算必然虚高，已失效；
+    // 明确提示重填，而不是显示一个偏大的数字或含糊的「暂未获取」。
+    val manualStale = remember(canEstimate, viewModel.manualBalanceRevision) {
+        canEstimate && BalanceEstimator.manualBalanceStale()
+    }
     val displayBalance = selectedBalance ?: estimate
 
     Box(modifier = Modifier.fillMaxSize().statusBarsPadding()) {
@@ -183,6 +188,7 @@ fun WalletScreen(viewModel: MainViewModel) {
                             selectedBalance != null && showWalletBalance -> "来自趣智校园账户的实时余额"
                             selectedBalance != null -> "来自校园卡账户的实时余额"
                             estimate != null -> "仅通过初始金额和账单进行估算，并非真实余额"
+                            manualStale -> "手动填写的余额已超过账单覆盖范围，请重新填写"
                             showWalletBalance -> "暂未获取到趣智校园余额"
                             else -> "暂未获取到一卡通余额"
                         },
@@ -228,9 +234,10 @@ fun WalletScreen(viewModel: MainViewModel) {
                         val dto = bill.consumeBillDTO
                         BillCard(
                             bill = bill,
-                            unpaid = viewModel.isDefaultProjectBill(bill) && dto.consumeDate in unpaidDates,
+                            unpaid = viewModel.isDefaultProjectBill(bill) &&
+                                dto.consumeDate?.let { it in unpaidDates } == true,
                             deducting = viewModel.deductingConsumeDate == dto.consumeDate,
-                            onDeduct = { pendingDeduct = dto.consumeDate to dto.consumeMoney },
+                            onDeduct = { pendingDeduct = dto.consumeDate.orEmpty() to dto.consumeMoney.orEmpty() },
                             onClick = { detailBill = dto }
                         )
                     }
@@ -320,13 +327,13 @@ fun WalletScreen(viewModel: MainViewModel) {
             title = { Text("账单详情", fontWeight = FontWeight.Bold) },
             text = {
                 Column {
-                    val name = dto.description.substringAfter(":")
-                    val dname = if (name.isNotEmpty()) DeviceInfo.formatDeviceName(name) else dto.description
+                    val name = dto.description.orEmpty().substringAfter(":")
+                    val dname = if (name.isNotEmpty()) DeviceInfo.formatDeviceName(name) else dto.description.orEmpty()
                     WDetailRow("设备名", dname)
                     WDetailRow("设备类型", dto.deviceTypeLabel)
                     WDetailRow("消费金额", MoneyFormat.billAmount(dto.consumeMoney))
-                    WDetailRow("消费时间", dto.consumeDate.take(19))
-                    WDetailRow("订单号", dto.orderId)
+                    WDetailRow("消费时间", dto.consumeDate.orEmpty().take(19))
+                    WDetailRow("订单号", dto.orderId.orEmpty())
                 }
             },
             confirmButton = { Button(onClick = { detailBill = null }) { Text("确定") } }
@@ -466,7 +473,7 @@ private fun BillCard(
                 }
                 Text(dto.deviceTypeLabel, fontSize = 12.sp, color = tc)
                 Spacer(Modifier.height(2.dp))
-                Text(dto.consumeDate.take(16), fontSize = 12.sp, color = AppColors.TextSecondary)
+                Text(dto.consumeDate.orEmpty().take(16), fontSize = 12.sp, color = AppColors.TextSecondary)
             }
             Column(horizontalAlignment = Alignment.End) {
                 Text(MoneyFormat.billAmount(dto.consumeMoney), fontSize = 16.sp,

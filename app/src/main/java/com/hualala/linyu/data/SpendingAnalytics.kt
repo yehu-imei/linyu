@@ -34,10 +34,10 @@ object SpendingAnalytics {
         }
         val byDate = bills.mapNotNull { bill ->
             val dto = bill.consumeBillDTO
-            val timestamp = BillDateParser.toEpochMillis(dto.consumeDate, zoneId)
+            val timestamp = BillDateParser.toEpochMillis(dto.consumeDate.orEmpty(), zoneId)
             if (timestamp == 0L) return@mapNotNull null
             val date = Instant.ofEpochMilli(timestamp).atZone(zoneId).toLocalDate()
-            val amount = dto.consumeMoney.toDoubleOrNull()
+            val amount = dto.consumeMoney?.toDoubleOrNull()
                 ?.takeIf { it.isFinite() && it >= 0.0 }
                 ?: return@mapNotNull null
             if (date < start || date > targetDay) return@mapNotNull null
