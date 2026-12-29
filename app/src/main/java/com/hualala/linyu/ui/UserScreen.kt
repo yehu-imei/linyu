@@ -1089,7 +1089,10 @@ private fun DownloadSection(
                 url = downloadUrl,
                 fileName = asset.name,
                 expectedSize = asset.sizeBytes,
-                releaseTag = release.tagName
+                releaseTag = release.tagName,
+                // 镜像是拼出来的地址，发版窗口期镜像还没同步同名附件时会 404；
+                // 下载失败自动回落 GitHub 原地址，而不是直接报失败让用户手动切源。
+                fallbackUrl = if (useMirror) asset.downloadUrl else null
             )
         }
     }
@@ -1201,8 +1204,9 @@ private fun DownloadSection(
 /**
  * 下载源开关。
  *
- * 默认走国内镜像而不是自动回落——Gitee 的仓库状态不像 GitHub 那么确定，
- * 与其猜哪个能用，不如把选择权给用户，下载失败时切一下就行。
+ * 开关决定首选源：开着先走国内镜像，镜像下载失败（还没同步附件 404 等）
+ * 自动回落 GitHub 原地址；关着只走 GitHub。选择权仍在用户手里，
+ * 回落只是免得发版窗口期对着拼出来的镜像死链直接报失败。
  */
 @Composable
 private fun DownloadSourceRow(useMirror: Boolean, onToggle: (Boolean) -> Unit) {

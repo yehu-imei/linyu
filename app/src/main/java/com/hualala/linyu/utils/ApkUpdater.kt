@@ -37,6 +37,16 @@ sealed interface ApkDownloadState {
     data class Failed(val message: String) : ApkDownloadState
 }
 
+/**
+ * 一次更新下载要依次尝试的地址：首选在前，回落在后，去重去空。
+ *
+ * 镜像地址是按 tag + 附件名拼出来的（见 GithubRelease.giteeApkUrl），
+ * 发版窗口期镜像还没同步同名附件时它会 404；这时回落到 GitHub 原地址，
+ * 而不是让用户对着一个明知可用的更新包看「下载失败」。
+ */
+internal fun apkDownloadUrls(primary: String, fallback: String?): List<String> =
+    listOf(primary, fallback).filterNotNull().filter { it.isNotBlank() }.distinct()
+
 /** 调起安装器的结果 */
 sealed interface ApkInstallResult {
     /** 已经拉起系统安装器 */
@@ -100,7 +110,8 @@ object ApkUpdater {
         url: String,
         fileName: String,
         expectedSize: Long = 0L,
-        releaseTag: String? = null
+        releaseTag: String? = null,
+        fallbackUrl: String? = null
     ) {
         if (isDownloading) return
         val app = context.applicationContext
@@ -116,12 +127,35 @@ object ApkUpdater {
                 val expectedSha256 = releaseTag
                     ?.takeIf { it.isNotBlank() }
                     ?.let { fetchExpectedSha256(it, fileName) }
-                val file = download(app, url, fileName, expectedSize, expectedSha256) { done, total ->
+                val onProgress: (Long, Long) -> Unit = { done, total ->
                     if (myAttempt == attempt) {
                         val pct = if (total > 0) ((done * 100) / total).toInt().coerceIn(0, 100) else -1
                         state = ApkDownloadState.Running(done, total, pct)
                     }
                 }
+                // 首选地址失败（镜像还没同步附件时 404、镜像文件损坏校验不过等）
+                // 就换回落地址再下一次；取消不算失败，必须原样抛出。
+                // 两个地址都失败时报最后一个的错误，和原来单地址的行为一致。
+                val urls = apkDownloadUrls(url, fallbackUrl)
+                var downloaded: File? = null
+                var lastError: Exception? = null
+                for ((index, candidate) in urls.withIndex()) {
+                    try {
+                        if (index > 0 && myAttempt == attempt) {
+                            state = ApkDownloadState.Running(0, 0, -1)
+                        }
+                        downloaded = download(app, candidate, fileName, expectedSize, expectedSha256, onProgress)
+                        break
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        lastError = e
+                        if (index < urls.lastIndex) {
+                            AppLogger.w("更新包首选地址下载失败（${e.message}），回落到备用地址")
+                        }
+                    }
+                }
+                val file = downloaded ?: throw (lastError ?: error("更新包下载失败"))
                 if (myAttempt == attempt) state = ApkDownloadState.Done(file)
             } catch (e: CancellationException) {
                 // 用户主动取消：状态由 cancel() 负责，这里不能报失败
