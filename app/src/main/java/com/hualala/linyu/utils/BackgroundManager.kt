@@ -3,6 +3,8 @@ package com.hualala.linyu.utils
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Matrix
+import android.media.ExifInterface
 import android.net.Uri
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
@@ -11,6 +13,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.ByteArrayInputStream
 import java.io.File
 
 /**
@@ -209,6 +212,38 @@ object BackgroundManager {
         var sample = 1
         while (bounds.outWidth / sample > maxDim || bounds.outHeight / sample > maxDim) sample *= 2
         val opts = BitmapFactory.Options().apply { inSampleSize = sample }
-        return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+        val decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts) ?: return null
+
+        // ⚠️ BitmapFactory 不看 EXIF：竖拍的相机照片很多是横向存储 +
+        // `Orientation=6/8`，不旋转直接用就是横过来的。而且 [saveFromUri] 会把
+        // 解码结果重编码成 JPEG 存进私有目录（不带 EXIF），方向信息一旦丢掉，
+        // 之后 [loadBitmap] 再怎么读也救不回来——所以必须在存图这一步就转正。
+        // 处理方式与扫码相册解码（QrScanActivity.loadBitmapForDecode）保持一致：
+        // 用框架自带的 `android.media.ExifInterface`（API 24+，minSdk 26 够用），
+        // 只处理 90/180/270 旋转。旋转只是交换宽高，最大边不变，采样结果仍满足 [MAX_DIM]。
+        val degrees = exifRotationDegrees(bytes)
+        if (degrees == 0) return decoded
+        val matrix = Matrix().apply { postRotate(degrees.toFloat()) }
+        val rotated = Bitmap.createBitmap(decoded, 0, 0, decoded.width, decoded.height, matrix, true)
+        if (rotated !== decoded) decoded.recycle()
+        return rotated
+    }
+
+    private fun exifRotationDegrees(bytes: ByteArray): Int {
+        val orientation = runCatching {
+            ExifInterface(ByteArrayInputStream(bytes)).getAttributeInt(
+                ExifInterface.TAG_ORIENTATION,
+                ExifInterface.ORIENTATION_NORMAL
+            )
+        }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
+        return rotationDegreesForOrientation(orientation)
+    }
+
+    /** EXIF Orientation → 需要顺时针旋转的角度；与扫码处一致，只认 90/180/270 三种旋转。 */
+    internal fun rotationDegreesForOrientation(orientation: Int): Int = when (orientation) {
+        ExifInterface.ORIENTATION_ROTATE_90 -> 90
+        ExifInterface.ORIENTATION_ROTATE_180 -> 180
+        ExifInterface.ORIENTATION_ROTATE_270 -> 270
+        else -> 0
     }
 }
