@@ -35,7 +35,7 @@ object BillDateParser {
         val (date, hourMinute, second, fraction) = match.destructured
         val base = runCatching {
             LocalDateTime.parse(
-                "$date'T'$hourMinute:${second.ifEmpty { "00" }}",
+                "${date}T$hourMinute:${second.ifEmpty { "00" }}",
                 baseFormatter
             )
         }.getOrNull() ?: return null
