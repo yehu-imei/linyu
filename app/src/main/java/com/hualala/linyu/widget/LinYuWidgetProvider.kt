@@ -295,7 +295,9 @@ internal object WidgetBridge {
     // 旧操作的收尾也会误清新操作的 busy。
     private val busyGate = WidgetBusyGate()
     private val recoveries = mutableMapOf<WidgetStartTarget, WidgetOpenRecovery>()
-    private val watchdogHandler = Handler(Looper.getMainLooper())
+    // 懒初始化：对象创建时就 new Handler 会让纯 JVM 单测（android stub）直接崩，
+    // 且小组件进程没用到看护时也不必提前绑主线程 Looper。
+    private val watchdogHandler by lazy { Handler(Looper.getMainLooper()) }
 
     /**
      * 云端开阀从点击到确认完的绝对预算。委托前台服务后不再受广播 10 秒限制，
