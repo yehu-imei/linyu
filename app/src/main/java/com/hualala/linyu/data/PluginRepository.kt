@@ -78,6 +78,9 @@ internal object PluginRepository {
     /** 客户端支持的插件 API 版本上限（清单里的 `apiVersion` 超过它就被跳过） */
     private const val SUPPORTED_API = 2
 
+    /** 客户端支持的插件 `versionEpoch` 上限（超过它的条目被跳过，而不是拖垮整个目录） */
+    private const val SUPPORTED_VERSION_EPOCH = 1L
+
     /**
      * 允许插件声明的权限白名单。
      *
@@ -306,9 +309,16 @@ internal object PluginRepository {
         val authorID = json.positiveLong("authorGithubId")
         require(!json.has("authorGithubId") || authorID != null) { "插件作者无效" }
         // 正式首版以 v1.0.0 起步，仍应更新此前已安装的预览版。
+        // 与 apiVersion 一样走 IncompatiblePlugin：目录里一条未来/无效的 epoch
+        // 只跳过该条目，不能让整个插件目录解析失败；直接导入该包仍会被拒绝
+        // （IncompatiblePlugin 是 IllegalArgumentException 的子类）。
         val epoch = if (json.has("versionEpoch")) {
-            require(json.positiveLong("versionEpoch") == 1L) { "插件版本无效" }
-            1
+            val value = json.positiveLong("versionEpoch")
+                ?: throw IncompatiblePlugin("插件版本无效")
+            if (value > SUPPORTED_VERSION_EPOCH) {
+                throw IncompatiblePlugin("需要新版淋浴（插件 versionEpoch=$value）")
+            }
+            value.toInt()
         } else 0
         // 将上一版已保存的内置清单调整为只展示作者，保留实际安装版本。
         val legacyAuthor = json.string("credit")?.trim()?.takeIf { author == "LinYu" && it.isNotEmpty() && it.length <= 48 }
