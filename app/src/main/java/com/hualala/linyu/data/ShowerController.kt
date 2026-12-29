@@ -255,7 +255,7 @@ object ShowerController {
                 if (restoreTarget != null && restoreTarget.currentOrder() == null) {
                     return OpenOutcome.Failed("原订单已变化，请刷新设备")
                 }
-                ensureActiveOrder(snCode, step.orderNo, device)
+                ensureActiveOrder(snCode, step.orderNo, device, context = projectContext, owner = session.owner)
                 rememberDevice(device)
                 return OpenOutcome.Resumed(step.orderNo)
             }
@@ -277,7 +277,7 @@ object ShowerController {
                                 return OpenOutcome.Failed("原订单已变化，请刷新设备")
                             }
                             AppLogger.w("恢复核对：$snCode 查询空闲但原订单仍处于未结算预扣态，继续恢复")
-                            ensureActiveOrder(snCode, restoreOrder.orderNo, device)
+                            ensureActiveOrder(snCode, restoreOrder.orderNo, device, context = projectContext, owner = session.owner)
                             rememberDevice(device)
                             return OpenOutcome.Resumed(restoreOrder.orderNo)
                         }
@@ -364,7 +364,8 @@ object ShowerController {
         ProjectAuthRepository.requireCurrent(session)
 
         // 4. 落盘：开阀时间戳 / 活跃订单 / 自动关停倒计时 / 上次使用设备
-        ensureActiveOrder(snCode, confirmedOrderNo, device, newOrderStartedAtMs = System.currentTimeMillis())
+        ensureActiveOrder(snCode, confirmedOrderNo, device, newOrderStartedAtMs = System.currentTimeMillis(),
+            context = projectContext, owner = session.owner)
         rememberDevice(device)
         if (autoDiscon > 0 && PrefsHelper.getAutoDisconRemain(snCode) <= 0) {
             PrefsHelper.setAutoDisconRemain(snCode, autoDiscon)
@@ -525,7 +526,8 @@ object ShowerController {
             if (presence is OrderPresence.Original) {
                 PrefsHelper.setStartedAt(snCode, attemptedAt)
                 PrefsHelper.clearAutoDiscon(snCode)
-                orders.add(newActiveOrder(snCode, presence.orderNo, null, context, session.owner))
+                orders.add(newActiveOrder(snCode, presence.orderNo, null,
+                    resolveActiveOrderStamp(context, session.owner, null, session.owner)))
                 if (PrefsHelper.occupiedSnCode == snCode) PrefsHelper.clearOccupied()
                 result = WidgetReconcileResult.Running(
                     ShowerOrderTarget(snCode, presence.orderNo, attemptedAt, session.owner)
@@ -695,18 +697,34 @@ object ShowerController {
      * 读出来构建「使用中」通知，列表为空会直接崩（`first()`）。
      * 4G 表路径在 [openValve] 里落盘；蓝牙表路径在 `BleShowerController.openValve`
      * 成功后调用这里，两条路径都得保证「先落盘、再启服务」。
+     *
+     * @param context 调用方已解析出的设备账户。开阀/恢复前都用 `forDevice` 解析过
+     *   （跨项目时还要刷新账户映射），必须把那份结果传进来原样落盘；不传时才回退
+     *   到本地缓存推导，而推导失败会把项目/账户/归属写成 null，换账号后这条订单
+     *   就成了谁都能看、能操作的无主订单。
+     * @param owner 登录账户标识，与 [context] 同一次登录解析，见 [resolveActiveOrderStamp]。
      */
-    fun ensureActiveOrder(snCode: String, orderNo: String, device: DeviceInfo?, newOrderStartedAtMs: Long? = null) {
-        val context = ProjectAuthRepository.knownContext(snCode)
+    fun ensureActiveOrder(
+        snCode: String,
+        orderNo: String,
+        device: DeviceInfo?,
+        newOrderStartedAtMs: Long? = null,
+        context: ProjectAuthContext? = null,
+        owner: String? = null
+    ) {
+        val session = NetworkModule.session()
+        val stamp = resolveActiveOrderStamp(
+            context = context,
+            owner = owner,
+            knownContext = if (context == null) ProjectAuthRepository.knownContext(snCode) else null,
+            sessionOwner = session.owner.takeIf { session.loginCode.isNotBlank() }
+        )
         // 原子地「有则不动、无则加入」——并发时不会重复也不会互相覆盖
         ActiveOrderRepository.update { list ->
             val existing = list.indexOfFirst { it.snCode == snCode }
             if (existing >= 0 && newOrderStartedAtMs == null) {
-                val old = list[existing]
-                list[existing] = old.copy(orderNo = orderNo.ifEmpty { old.orderNo },
-                    projectId = context?.projectId ?: old.projectId,
-                    accountId = context?.accountId ?: old.accountId,
-                    authOwner = context?.let { NetworkModule.session().owner } ?: old.authOwner)
+                // 已有订单属于其他账户时不覆盖它的归属，见 mergeActiveOrderStamp。
+                mergeActiveOrderStamp(list[existing], orderNo, stamp)?.let { list[existing] = it }
                 return@update
             }
             if (newOrderStartedAtMs != null) {
@@ -714,7 +732,7 @@ object ShowerController {
                 PrefsHelper.setStartedAt(snCode, newOrderStartedAtMs)
                 PrefsHelper.clearAutoDiscon(snCode)
             }
-            list.add(newActiveOrder(snCode, orderNo, device, context, context?.let { NetworkModule.session().owner }))
+            list.add(newActiveOrder(snCode, orderNo, device, stamp))
         }
     }
 
@@ -722,8 +740,7 @@ object ShowerController {
         snCode: String,
         orderNo: String,
         device: DeviceInfo?,
-        context: ProjectAuthContext?,
-        owner: String?
+        stamp: ActiveOrderStamp
     ) = ActiveOrder(
         snCode = snCode,
         orderNo = orderNo,
@@ -731,9 +748,9 @@ object ShowerController {
         deviceMac = device?.macAddress ?: PrefsHelper.lastDeviceMac,
         deviceEmoji = device?.typeEmoji ?: PrefsHelper.lastDeviceEmoji,
         preDeduct = device?.withholdMoney ?: PrefsHelper.lastDeviceWithholdMoney.toDouble(),
-        projectId = context?.projectId,
-        accountId = context?.accountId,
-        authOwner = owner
+        projectId = stamp.projectId,
+        accountId = stamp.accountId,
+        authOwner = stamp.authOwner
     )
 
     /**

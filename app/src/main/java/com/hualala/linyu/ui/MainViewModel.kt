@@ -682,7 +682,7 @@ class MainViewModel : ViewModel() {
                         if (info != null) {
                             val saved = activeOrders.firstOrNull { it.snCode == snCode }
                             if (saved == null || saved.orderNo.isBlank()) {
-                                ShowerController.ensureActiveOrder(snCode, orderNo, info)
+                                ShowerController.ensureActiveOrder(snCode, orderNo, info, context = context, owner = session.owner)
                                 syncActiveOrdersFromPrefs()
                             }
                         }

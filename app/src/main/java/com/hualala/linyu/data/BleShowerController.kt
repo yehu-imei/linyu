@@ -281,7 +281,7 @@ object BleShowerController {
                     val order = queryCurrentOrder()
                     if (order != null && pending.identifiesRunningOrder(st.state, order)) {
                         ShowerController.ensureActiveOrder(device.snCode, pending.session.orderNo, device,
-                            newOrderStartedAtMs = pending.startedAt)
+                            newOrderStartedAtMs = pending.startedAt, context = context, owner = login.owner)
                         PrefsHelper.clearPendingBleOpen(pending)
                         return OpenOutcome.Resumed(pending.session.copy(
                             protocolType = st.protocolType, randomNumber = st.randomNumber
@@ -532,7 +532,7 @@ object BleShowerController {
                 // 蓝牙路径以前漏了这一步（4G 路径在 openValve 里有），
                 // 服务拿到空列表直接 `first()` 崩溃，进程死掉、连接丢失、阀关不了。
                 ShowerController.ensureActiveOrder(device.snCode, session.orderNo, device,
-                    newOrderStartedAtMs = pendingWrite.startedAt)
+                    newOrderStartedAtMs = pendingWrite.startedAt, context = context, owner = login.owner)
                 PrefsHelper.clearPendingBleOpen(pendingWrite)
                 OpenOutcome.Opened(session)
             } else {
