@@ -1,38 +1,27 @@
 package com.hualala.linyu.utils
 
-import com.hualala.linyu.ble.BleController
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import java.util.UUID
 
 class BluetoothDeviceNamePolicyTest {
-    private val otherUuid: UUID = UUID.fromString("0000110B-0000-1000-8000-00805F9B34FB")
 
     @Test fun `renamed earbuds containing the prefix are not candidates`() {
-        assertFalse(BluetoothDeviceNamePolicy.isCandidate("MyKLCXKJ-WaterBuds", null))
-        assertFalse(BluetoothDeviceNamePolicy.isCandidate("耳机KLCXKJ-Water", emptyList()))
-        assertTrue(BluetoothDeviceNamePolicy.isNearMiss("MyKLCXKJ-WaterBuds", null))
+        assertFalse(BluetoothDeviceNamePolicy.isCandidate("MyKLCXKJ-WaterBuds"))
+        assertFalse(BluetoothDeviceNamePolicy.isCandidate("耳机KLCXKJ-Water"))
+        assertTrue(BluetoothDeviceNamePolicy.isNearMiss("MyKLCXKJ-WaterBuds"))
     }
 
-    @Test fun `prefix name without advertised uuids is still a candidate`() {
-        // 部分固件不广播服务列表，硬性要求 UUID 会把真设备漏扫
-        assertTrue(BluetoothDeviceNamePolicy.isCandidate("KLCXKJ-Water", null))
-        assertTrue(BluetoothDeviceNamePolicy.isCandidate("klcxkj-water-320", emptyList()))
-    }
-
-    @Test fun `advertised uuids must include the water service`() {
-        assertTrue(
-            BluetoothDeviceNamePolicy.isCandidate(
-                "KLCXKJ-Water", listOf(otherUuid, BleController.SERVICE_UUID)
-            )
-        )
-        assertFalse(BluetoothDeviceNamePolicy.isCandidate("KLCXKJ-Water", listOf(otherUuid)))
-        assertTrue(BluetoothDeviceNamePolicy.isNearMiss("KLCXKJ-Water", listOf(otherUuid)))
+    @Test fun `prefix name is a candidate regardless of advertised uuids`() {
+        // FF00 是连接后 GATT 里的服务，固件未必广播它；广播 UUID 不参与判定，
+        // 名字对上就收——以前广播带了非 FF00 的 UUID 会把真设备挡在列表外。
+        assertTrue(BluetoothDeviceNamePolicy.isCandidate("KLCXKJ-Water"))
+        assertTrue(BluetoothDeviceNamePolicy.isCandidate("klcxkj-water-320"))
+        assertFalse(BluetoothDeviceNamePolicy.isNearMiss("KLCXKJ-Water"))
     }
 
     @Test fun `unrelated names are neither candidates nor near misses`() {
-        assertFalse(BluetoothDeviceNamePolicy.isCandidate("AirPods", null))
-        assertFalse(BluetoothDeviceNamePolicy.isNearMiss("AirPods", null))
+        assertFalse(BluetoothDeviceNamePolicy.isCandidate("AirPods"))
+        assertFalse(BluetoothDeviceNamePolicy.isNearMiss("AirPods"))
     }
 }

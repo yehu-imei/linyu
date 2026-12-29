@@ -10,9 +10,7 @@ import android.bluetooth.le.ScanSettings
 import android.content.Context
 import android.os.Handler
 import android.os.Looper
-import com.hualala.linyu.ble.BleController
 import com.hualala.linyu.model.NearbyDevice
-import java.util.UUID
 
 /**
  * @param onScanTimeout 扫描结束回调，参数是**是否正常扫完**。
@@ -48,10 +46,11 @@ class BluetoothScanner(
         override fun onScanResult(callbackType: Int, result: ScanResult) {
             val device = result.device
             val deviceName = result.scanRecord?.deviceName ?: device.name ?: return
-            // 广播里带了服务 UUID 时拿它二次确认；没带时只能靠名字前缀，
-            // 不能因为固件没广播 FF00 就把真设备全漏掉（见 BluetoothDeviceNamePolicy）。
+            // 只按广播名判定。FF00 是连接后 GATT 里的服务，不一定出现在
+            // 广播包里，拿广播 UUID 硬过滤会把真设备整批挡掉；UUID 只留给
+            // 下面近似名的排查日志，不参与拦截（见 BluetoothDeviceNamePolicy）。
             val advertisedUuids = result.scanRecord?.serviceUuids?.map { it.uuid }
-            if (BluetoothDeviceNamePolicy.isCandidate(deviceName, advertisedUuids)) {
+            if (BluetoothDeviceNamePolicy.isCandidate(deviceName)) {
                 onDeviceFound(
                     NearbyDevice(
                         name = deviceName,
@@ -59,7 +58,7 @@ class BluetoothScanner(
                         rssi = result.rssi
                     )
                 )
-            } else if (BluetoothDeviceNamePolicy.isNearMiss(deviceName, advertisedUuids) &&
+            } else if (BluetoothDeviceNamePolicy.isNearMiss(deviceName) &&
                 loggedNearMisses.add("${device.address}|$deviceName")
             ) {
                 // 留一条日志：真机若因固件改了广播名/服务 UUID 被这里挡下，
@@ -131,22 +130,20 @@ class BluetoothScanner(
  *
  * 以前用 `contains("KLCXKJ-Water")`：任何蓝牙设备改名成
  * `xxKLCXKJ-Waterxx`（比如耳机）都会混进附近设备列表，点开还查不到台账。
- * 现在要求广播名以该前缀**开头**；广播里带了服务 UUID 时再二次确认
- * 含热水器的 FF00 服务——改名冒充的设备通常广播的是自己的服务 UUID，
- * 对不上就挡下。广播里没带服务 UUID 时不硬拦：部分固件不广播服务列表，
- * 硬性要求会把真设备整批漏扫，只能退回前缀判定。
+ * 现在只要求广播名以该前缀**开头**，不再拿广播服务 UUID 二次确认：
+ * 热水器的 FF00 是连接后 GATT 里的服务，固件未必把它写进广播包，
+ * 广播里带了别的 UUID（或只带厂商数据）时硬过滤会把真设备挡在列表外，
+ * 表现为「未发现附近设备」且根本走不到查台账那一步。冒充设备即便混进来，
+ * 后续查台账/连接验 FF00/FF01/FF02 也会把它筛掉，不值得在扫描层误杀真机。
  */
 internal object BluetoothDeviceNamePolicy {
     private const val DEVICE_NAME_PREFIX = "KLCXKJ-Water"
 
-    fun isCandidate(deviceName: String, advertisedServiceUuids: Collection<UUID>?): Boolean {
-        if (!deviceName.startsWith(DEVICE_NAME_PREFIX, ignoreCase = true)) return false
-        if (advertisedServiceUuids.isNullOrEmpty()) return true
-        return advertisedServiceUuids.any { it == BleController.SERVICE_UUID }
-    }
+    fun isCandidate(deviceName: String): Boolean =
+        deviceName.startsWith(DEVICE_NAME_PREFIX, ignoreCase = true)
 
-    /** 名字像热水器但没通过判定（子串冒充，或服务 UUID 对不上），值得记一条日志。 */
-    fun isNearMiss(deviceName: String, advertisedServiceUuids: Collection<UUID>?): Boolean =
+    /** 名字像热水器但没通过判定（子串冒充），值得记一条日志。 */
+    fun isNearMiss(deviceName: String): Boolean =
         deviceName.contains(DEVICE_NAME_PREFIX, ignoreCase = true) &&
-            !isCandidate(deviceName, advertisedServiceUuids)
+            !isCandidate(deviceName)
 }
