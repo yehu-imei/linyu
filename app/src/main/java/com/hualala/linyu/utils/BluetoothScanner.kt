@@ -149,7 +149,6 @@ internal object BluetoothDeviceNamePolicy {
      */
     fun isNearMiss(deviceName: String): Boolean {
         val name = deviceName.trim()
-        return !isCandidate(name) && name.contains("Water", ignoreCase = true) &&
-            name.contains("KLCXKJ", ignoreCase = true)
+        return !isCandidate(name) && name.contains("KLCXKJ", ignoreCase = true)
     }
 }
