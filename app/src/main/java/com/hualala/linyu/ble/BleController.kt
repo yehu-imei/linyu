@@ -14,11 +14,12 @@ import com.hualala.linyu.utils.AppLogger
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.channels.Channel
-import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.channels.ClosedReceiveChannelException
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeout
 import java.util.UUID
-import java.util.concurrent.atomic.AtomicBoolean
-import kotlin.coroutines.resume
+import java.util.concurrent.atomic.AtomicLong
 
 /** 连接结果。**必须区分「连上了但不是水控设备」**——见 [NoService] */
 sealed interface BleConnectResult {
@@ -112,14 +113,36 @@ class BleController(private val context: Context) {
     private var gatt: BluetoothGatt? = null
     private var writeChar: BluetoothGattCharacteristic? = null
 
-    /** 收到的帧（cmd to payload）。用 Channel 而非回调，上层可以直接 await */
-    private val incoming = Channel<Pair<Int, ByteArray>>(Channel.UNLIMITED)
+    /**
+     * 连接代次：每次 [connect] / [disconnect] / 断开回调都递增。
+     *
+     * 每条连接用**自己的回调对象**（闭包捕获代次），旧连接迟到的回调
+     * 代次对不上就直接丢弃，不会污染新连接的等待者、帧队列和 ready 状态。
+     */
+    private val connectionGeneration = AtomicLong(0L)
+
+    /**
+     * 收到的帧（cmd to payload）。用 Channel 而非回调，上层可以直接 await。
+     *
+     * ⚠️ 每个代次一条 Channel：断开时关闭旧 Channel，等应答的协程立刻被
+     * [ClosedReceiveChannelException] 唤醒失败，而不是悬到超时；重连用新
+     * Channel，旧连接排队的帧也不会串进新连接。
+     */
+    @Volatile private var incoming = Channel<Pair<Int, ByteArray>>(Channel.UNLIMITED)
 
     /** 累积收到的字节，按 `0x0A` 切帧——一帧可能分多次通知到达 */
     private val rxBuf = java.io.ByteArrayOutputStream()
 
     private var notifySignal: CompletableDeferred<Boolean>? = null
     private var writeSignal: CompletableDeferred<Boolean>? = null
+
+    /**
+     * 命令互斥：同一时刻只允许一条命令在等应答。
+     *
+     * 写回执等待者与帧队列都是单槽的，两条命令并发会互相覆盖等待者、
+     * 抢对方的应答帧。断开会失败当前等待者，所以持锁命令不会悬死。
+     */
+    private val commandMutex = Mutex()
 
     @Volatile private var ready = false
 
@@ -183,12 +206,20 @@ class BleController(private val context: Context) {
         disconnect()
         ready = false
         sawNoService = false
+        val generation = connectionGeneration.incrementAndGet()
+        incoming = Channel(Channel.UNLIMITED)
+        synchronized(rxBuf) { rxBuf.reset() }
         val notifyDone = CompletableDeferred<Boolean>()
         notifySignal = notifyDone
 
         return try {
             withTimeout(timeoutMs) {
-                gatt = device.connectGatt(context, false, callback)
+                // 本条连接专属的回调对象捕获 generation：旧连接的迟到回调
+                // 即使在新 gatt 赋值前到达，也会因代次不符被丢弃。
+                val newGatt = device.connectGatt(context, false, makeCallback(generation))
+                    ?: return@withTimeout BleConnectResult.Failed("蓝牙连接异常")
+                if (generation == connectionGeneration.get()) gatt = newGatt
+                else runCatching { newGatt.close() }
                 // 等「通知已开启」——这才是真正可用的时刻
                 if (notifyDone.await()) BleConnectResult.Ready
                 else if (sawNoService) BleConnectResult.NoService
@@ -203,21 +234,34 @@ class BleController(private val context: Context) {
             AppLogger.e("BLE 连接异常", t)
             BleConnectResult.Failed("蓝牙连接异常")
         } finally {
-            notifySignal = null
-            if (sawNoService || !ready) disconnect()
+            // 只清自己的等待者，别清掉并发新连接刚挂上的
+            if (notifySignal === notifyDone) notifySignal = null
+            if (generation == connectionGeneration.get() && (sawNoService || !ready)) disconnect()
         }
     }
 
     fun disconnect() {
+        // 先推进代次：此后旧连接的任何回调都是迟到回调，直接丢弃
+        connectionGeneration.incrementAndGet()
         ready = false
         runCatching { gatt?.disconnect() }
         runCatching { gatt?.close() }
         gatt = null
         writeChar = null
         synchronized(rxBuf) { rxBuf.reset() }
-        // 把还挂着的等待都放掉，别让上层协程悬着
+        failWaiters()
+    }
+
+    /**
+     * 失败全部等待者：通知开启、写回执、等应答帧三处都不能悬着。
+     * 关旧帧 Channel 唤醒 `incoming.receive()`，再换一条新的给下个代次。
+     */
+    private fun failWaiters() {
         notifySignal?.takeIf { !it.isCompleted }?.complete(false)
         writeSignal?.takeIf { !it.isCompleted }?.complete(false)
+        val stale = incoming
+        incoming = Channel(Channel.UNLIMITED)
+        stale.close()
     }
 
     // ════════════════════════════════════════════
@@ -234,21 +278,25 @@ class BleController(private val context: Context) {
         data: ByteArray = ByteArray(0),
         replyCmd: Int = cmd,
         timeoutMs: Long = DEFAULT_TIMEOUT_MS
-    ): ByteArray? {
-        if (!ready) { AppLogger.w("BLE 未就绪，丢弃命令 0x${cmd.toString(16)}"); return null }
+    ): ByteArray? = commandMutex.withLock {
+        if (!ready) { AppLogger.w("BLE 未就绪，丢弃命令 0x${cmd.toString(16)}"); return@withLock null }
+        val generation = connectionGeneration.get()
+        // 捕获本代次的帧 Channel：断开关闭它时，下面的 receive 立刻失败，
+        // 不会悬到超时，也不会收到重连后新代次的帧。
+        val channel = incoming
 
         // ⚠️ **先清残留、再发命令**——顺序不能反。
         // 设备会**主动推帧**（上一笔未结算交易的 0x22+0x85，即官方「蓝牙重连自动结算」
         // 的设备侧机制）。如果先 write 再 drain，写命令与等应答之间的窗口里到达的
         // 主动推帧会被误当成**本次命令的应答**：2026-09-29 实测，上一笔的消费数据
         // 被用这一笔的会话上传，服务端对不上账，报 170「签名错误」。
-        drainIncoming()
+        drainIncoming(channel)
 
-        if (!write(BleFrame.cmdToWire(cmd, data))) return null
-        return try {
+        if (!write(BleFrame.cmdToWire(cmd, data), generation)) return@withLock null
+        try {
             withTimeout(timeoutMs) {
                 while (true) {
-                    val (got, payload) = incoming.receive()
+                    val (got, payload) = channel.receive()
                     if (got == replyCmd) return@withTimeout payload
                     AppLogger.i("BLE 丢弃非期望帧 cmd=0x${got.toString(16)}")
                 }
@@ -256,6 +304,9 @@ class BleController(private val context: Context) {
             }
         } catch (_: TimeoutCancellationException) {
             AppLogger.w("BLE 等应答超时 cmd=0x${cmd.toString(16)}（${timeoutMs}ms）")
+            null
+        } catch (_: ClosedReceiveChannelException) {
+            AppLogger.w("BLE 连接已断开，等应答的命令失败 cmd=0x${cmd.toString(16)}")
             null
         }
     }
@@ -317,9 +368,9 @@ class BleController(private val context: Context) {
     }
 
     /** 丢掉还没被取走的帧 */
-    private fun drainIncoming() {
+    private fun drainIncoming(channel: Channel<Pair<Int, ByteArray>>) {
         while (true) {
-            val r = incoming.tryReceive()
+            val r = channel.tryReceive()
             if (r.isFailure) break
             AppLogger.i("BLE 丢弃残留帧 cmd=0x${r.getOrNull()?.first?.toString(16)}")
         }
@@ -335,12 +386,14 @@ class BleController(private val context: Context) {
      * 一帧 HEX 文本动辄上百字节，一次性写只会失败；而连续写不等回执，
      * 设备侧会丢片。
      */
-    private suspend fun write(wire: ByteArray): Boolean {
+    private suspend fun write(wire: ByteArray, generation: Long): Boolean {
         val c = writeChar ?: run { AppLogger.w("BLE 写入失败：特征未就绪"); return false }
         val g = gatt ?: return false
 
         var offset = 0
         while (offset < wire.size) {
+            // 连接已换代（断开/重连）就别再往旧 gatt 上写分片
+            if (generation != connectionGeneration.get() || !ready) return false
             val len = minOf(CHUNK, wire.size - offset)
             val chunk = wire.copyOfRange(offset, offset + len)
             val signal = CompletableDeferred<Boolean>()
@@ -350,22 +403,24 @@ class BleController(private val context: Context) {
                 writeChunk(g, c, chunk)
             } catch (t: Throwable) {
                 AppLogger.e("BLE 写入异常", t)
-                writeSignal = null
+                if (writeSignal === signal) writeSignal = null
                 return false
             }
             if (!accepted) {
                 AppLogger.w("BLE 分片未被接受（offset=$offset）")
-                writeSignal = null
+                if (writeSignal === signal) writeSignal = null
                 return false
             }
+            // 断开时 failWaiters 会把 signal 完成为 false，这里立刻醒来失败，
+            // 不必等满 3 秒；重连后的新等待者也不会被这里清掉（恒等比对）。
             val ok = try {
                 withTimeout(3_000L) { signal.await() }
             } catch (_: TimeoutCancellationException) {
                 AppLogger.w("BLE 分片写入超时（offset=$offset）")
-                writeSignal = null
+                if (writeSignal === signal) writeSignal = null
                 return false
             }
-            writeSignal = null
+            if (writeSignal === signal) writeSignal = null
             if (!ok) return false
 
             offset += len
@@ -398,23 +453,47 @@ class BleController(private val context: Context) {
     //  GATT 回调
     // ════════════════════════════════════════════
 
-    private val callback = object : BluetoothGattCallback() {
+    /**
+     * 每条连接专属的回调对象，闭包捕获该连接的 [generation]。
+     *
+     * 校验两层，缺一不可：
+     * 1. **代次**：旧连接的回调对象代次已过期，迟到回调直接丢弃——
+     *    哪怕它赶在新 `gatt` 赋值之前到达，也认得出不是本条连接的；
+     * 2. **实例 + UUID**：`g === gatt` 且特征/描述符 UUID 对得上，
+     *    别的特征的写回执/通知不能完成本命令的等待者或冒充应答帧。
+     */
+    private fun makeCallback(generation: Long) = object : BluetoothGattCallback() {
+
+        /** 本回调是否仍属于当前连接（代次未过期且 gatt 实例一致） */
+        private fun isCurrent(g: BluetoothGatt): Boolean =
+            generation == connectionGeneration.get() && (gatt == null || g === gatt)
 
         override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
+            if (!isCurrent(g)) return
             when (newState) {
                 BluetoothProfile.STATE_CONNECTED -> {
+                    if (gatt == null) gatt = g
                     AppLogger.i("BLE 已连接，开始发现服务")
                     runCatching { g.discoverServices() }
                 }
                 BluetoothProfile.STATE_DISCONNECTED -> {
                     AppLogger.w("BLE 已断开（status=$status）")
+                    // 推进代次并失败全部等待者：等写回执/等应答帧的协程
+                    // 立刻醒来失败，不悬到各自的超时；此后本连接的任何
+                    // 迟到回调都会因代次不符被丢弃。
+                    connectionGeneration.incrementAndGet()
                     ready = false
-                    notifySignal?.takeIf { !it.isCompleted }?.complete(false)
+                    if (gatt === g) gatt = null
+                    writeChar = null
+                    synchronized(rxBuf) { rxBuf.reset() }
+                    runCatching { g.close() }
+                    failWaiters()
                 }
             }
         }
 
         override fun onServicesDiscovered(g: BluetoothGatt, status: Int) {
+            if (!isCurrent(g)) return
             if (status != BluetoothGatt.GATT_SUCCESS) {
                 AppLogger.w("BLE 服务发现失败 status=$status")
                 notifySignal?.takeIf { !it.isCompleted }?.complete(false)
@@ -460,6 +539,11 @@ class BleController(private val context: Context) {
             descriptor: BluetoothGattDescriptor,
             status: Int
         ) {
+            if (!isCurrent(g)) return
+            // 只认 FF01 特征的 CCCD 写回执，别的描述符不能把连接标成可用
+            if (descriptor.uuid != CCCD_UUID ||
+                descriptor.characteristic?.uuid != NOTIFY_UUID
+            ) return
             val ok = status == BluetoothGatt.GATT_SUCCESS
             ready = ok
             AppLogger.i("BLE 通知开启${if (ok) "成功，可以发命令" else "失败 status=$status"}")
@@ -471,6 +555,7 @@ class BleController(private val context: Context) {
             characteristic: BluetoothGattCharacteristic,
             status: Int
         ) {
+            if (!isCurrent(g) || characteristic.uuid != WRITE_UUID) return
             writeSignal?.takeIf { !it.isCompleted }?.complete(status == BluetoothGatt.GATT_SUCCESS)
         }
 
@@ -478,13 +563,16 @@ class BleController(private val context: Context) {
             g: BluetoothGatt,
             characteristic: BluetoothGattCharacteristic
         ) {
+            if (!isCurrent(g) || characteristic.uuid != NOTIFY_UUID) return
             val bytes = characteristic.value ?: return
-            appendAndDispatch(bytes)
+            appendAndDispatch(bytes, generation)
         }
     }
 
-    /** 累积字节并按 `0x0A` 切出完整帧 */
-    private fun appendAndDispatch(bytes: ByteArray) {
+    /** 累积字节并按 `0x0A` 切出完整帧。代次已过期的字节不进缓冲、不进队列。 */
+    private fun appendAndDispatch(bytes: ByteArray, generation: Long) {
+        if (generation != connectionGeneration.get()) return
+        val channel = incoming
         val frames = mutableListOf<ByteArray>()
         synchronized(rxBuf) {
             rxBuf.write(bytes)
@@ -508,7 +596,7 @@ class BleController(private val context: Context) {
             val cmd = BleFrame.cmdOf(frame)
             val payload = BleFrame.payloadOf(frame) ?: ByteArray(0)
             AppLogger.i("BLE 收帧 cmd=0x${cmd.toString(16)} payload=${BleFrame.toHex(payload)}")
-            incoming.trySend(cmd to payload)
+            if (generation == connectionGeneration.get()) channel.trySend(cmd to payload)
         }
     }
 }

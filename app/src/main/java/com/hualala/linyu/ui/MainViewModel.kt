@@ -1021,7 +1021,7 @@ class MainViewModel : ViewModel() {
         }
 
         // 蓝牙通道互斥：小组件服务可能正在操作同一台设备，两边同时 connectGatt 会互抢连接
-        if (!BleArbiter.begin(snCode, "app")) {
+        val arbiterToken = BleArbiter.begin(snCode, "app") ?: run {
             showerError = ShowerError("该设备正在处理其他蓝牙操作，请稍候再试", ShowerErrorKind.BAD_DEVICE)
             return
         }
@@ -1046,7 +1046,7 @@ class MainViewModel : ViewModel() {
             null
         } finally {
             // 临界区（连设备 + 开阀）结束即释放，后面的状态处理不需要独占
-            BleArbiter.end(snCode)
+            BleArbiter.end(arbiterToken)
         }
         bleProgress = null
 
@@ -1576,7 +1576,7 @@ class MainViewModel : ViewModel() {
         }
         val affectsPage = isShowering && showerSnCode == snCode
         if (affectsPage && isStopping) return
-        if (!BleArbiter.begin(snCode, "app")) {
+        val arbiterToken = BleArbiter.begin(snCode, "app") ?: run {
             toastMessage = "该设备正在处理其他蓝牙操作，请稍候再试"
             endStopAttempt()
             return
@@ -1644,7 +1644,7 @@ class MainViewModel : ViewModel() {
                 toastMessage = "停止失败，请重试"
             } finally {
                 if (liveConnection == null) ble.disconnect()
-                BleArbiter.end(snCode)
+                BleArbiter.end(arbiterToken)
                 if (affectsPage) {
                     bleProgress = null
                     if (showerPageTarget?.sameOrderAs(target) == true) isStopping = false

@@ -41,8 +41,9 @@ import kotlinx.coroutines.withContext
  *
  * 1. **费率包必须来自服务端**——自己造一个写进设备，可能多扣钱或损坏设备
  * 2. **`randomNumber` 必须用设备给的**——它在状态帧里，本地生成的对不上
- * 3. **失败必须上报**（[failBluetoothOrderSafe]）——蓝牙通道没有服务端兜底，
- *    不报的话这一单会一直挂在预扣状态
+ * 3. **确认未写设备才报失败**（[reportFail]）——蓝牙通道没有服务端兜底，
+ *    不报的话预扣会一直挂着；但关阀/结算未确认时报失败可能作废订单、
+ *    让后续 upload 被拒丢账单，那种情况只能保留 session 重试。
  */
 object BleShowerController {
 
@@ -272,12 +273,34 @@ object BleShowerController {
                     return OpenOutcome.Unconfirmed("上次开启的设备信息已变化，请核对设备")
                 }
                 if (st.state == 0) {
+                    // 设备确认空闲 ⇒ 费率包没写进去（或已无记录），这时报失败
+                    // 释放预扣是安全的。报失败没确认前**保留 pending**，
+                    // 下次开启先重试上报，不能清掉后让预扣一直挂着无人重试。
                     if (pending.session.consumeDate.isNotBlank()) {
                         AppLogger.i("蓝牙待确认订单回空闲，补报失败释放预扣：sn=$snCode")
-                        reportFail(loginCode, telephone, pending.session)
+                        if (!reportFail(loginCode, telephone, pending.session)) {
+                            return OpenOutcome.Failed("上次预扣释放未确认，请稍后重试")
+                        }
                     }
                     PrefsHelper.clearPendingBleOpen(pending)
                     return OpenOutcome.Failed("设备当前空闲，请重新开启")
+                }
+                if (st.state == STATE_PENDING_SETTLE || st.state == STATE_PENDING_SETTLE_ALT) {
+                    // 费率包其实写进去了、阀也已关，只剩遗留记录：走补结算
+                    // （upload），**不能报 fail**——fail 与 upload 在服务端
+                    // 是否互斥未经证实，保守起见已产生消费记录就只走 upload，
+                    // 结算没确认前保留 pending 供下次重试。
+                    AppLogger.i("蓝牙待确认订单已关阀待结算（state=${st.state}），补结算")
+                    val settleResult = settlePending(ble, st, loginCode, telephone, context)
+                    if (settleResult !is SettleOutcome.Uploaded) {
+                        return OpenOutcome.Failed("设备有未结算记录，自动补结算失败，请稍后重试")
+                    }
+                    PrefsHelper.clearPendingBleOpen(pending)
+                    if (!settleResult.recordCleared) {
+                        return OpenOutcome.Failed("账单已结清，设备清理未确认，请靠近后重试")
+                    }
+                    ble.disconnect()
+                    return OpenOutcome.Recovered("上笔账单已结清，请重新开启")
                 }
                 if (st.state == 1 && pending.session.orderNo.isNotBlank()) {
                     val order = queryCurrentOrder()
@@ -432,8 +455,13 @@ object BleShowerController {
                         )
                     }
                     pending?.let { p ->
-                        if (!uploadedPendingRecord && p.session.consumeDate.isNotBlank()) {
-                            reportFail(loginCode, telephone, p.session)
+                        // 设备已确认空闲且遗留记录不是靠 upload 结清的，才报 fail；
+                        // 没确认上报成功就保留 pending 并中止本次开启——
+                        // 继续走下去新 pending 会覆盖旧的，预扣就再没人重试释放。
+                        if (!uploadedPendingRecord && p.session.consumeDate.isNotBlank() &&
+                            !reportFail(loginCode, telephone, p.session)
+                        ) {
+                            return OpenOutcome.Failed("上次预扣释放未确认，请稍后重试")
                         }
                         PrefsHelper.clearPendingBleOpen(p)
                         pending = null
@@ -454,8 +482,10 @@ object BleShowerController {
 
             if (forceReplace && st.state == 0) {
                 pending?.let { p ->
-                    if (p.session.consumeDate.isNotBlank()) {
-                        reportFail(loginCode, telephone, p.session)
+                    if (p.session.consumeDate.isNotBlank() &&
+                        !reportFail(loginCode, telephone, p.session)
+                    ) {
+                        return OpenOutcome.Failed("上次预扣释放未确认，请稍后重试")
                     }
                     PrefsHelper.clearPendingBleOpen(p)
                     pending = null
@@ -497,14 +527,10 @@ object BleShowerController {
 
             val downDataHex = resp.data.downData.orEmpty()
             val consumeDate = resp.data.consumeDate.orEmpty()
-            val downBytes = BleFrame.fromHex(downDataHex)
-            // 费率包不合法就绝不能往设备里写——写进去的东西不对，后果不是"失败"而是"扣错钱"
-            if (downBytes == null || downBytes.isEmpty()) {
-                AppLogger.e("费率包无效：${downDataHex.take(64)}", null)
-                return OpenOutcome.Failed(failMessage("获取计费信息失败，请重试"))
-            }
 
-            // ④ 写入费率包——这一步真正开阀
+            // ⚠️ rateOrder 一成功服务端就已建单预扣。先把 session 持久化成
+            // pending，再做任何可能放弃的校验——否则费率包无效/保存失败/
+            // 鉴权变化这类放弃路径会让预扣挂着，且本地没有任何重试凭据。
             val session = Session(
                 snCode = snCode,
                 mac = connectAddress,
@@ -519,10 +545,26 @@ object BleShowerController {
                 authOwner = login.owner
             )
             val pendingWrite = PendingBleOpen(session, System.currentTimeMillis())
-            ProjectAuthRepository.requireCurrent(login)
             if (!withContext(Dispatchers.IO) { PrefsHelper.savePendingBleOpen(pendingWrite) }) {
+                // 设备还没写任何东西，确认未写 ⇒ 可以报 fail 释放预扣；
+                // 连 pending 都存不下时只能靠内存里这份 session 立刻上报。
+                AppLogger.w("蓝牙 pending 保存失败，立即上报失败释放预扣")
+                reportFail(loginCode, telephone, session)
                 return OpenOutcome.Failed("无法保存订单状态，请重试")
             }
+            val downBytes = BleFrame.fromHex(downDataHex)
+            // 费率包不合法就绝不能往设备里写——写进去的东西不对，后果不是"失败"而是"扣错钱"。
+            // 此时确认未写设备，报 fail 释放预扣；上报没确认就保留 pending 下次重试。
+            if (downBytes == null || downBytes.isEmpty()) {
+                AppLogger.e("费率包无效：${downDataHex.take(64)}", null)
+                if (reportFail(loginCode, telephone, session)) {
+                    PrefsHelper.clearPendingBleOpen(pendingWrite)
+                }
+                return OpenOutcome.Failed(failMessage("获取计费信息失败，请重试"))
+            }
+
+            // ④ 写入费率包——这一步真正开阀。鉴权变化时 pending 已落盘，
+            // 设备未写，下次开启会在 state=0 分支补报 fail，不会丢。
             ProjectAuthRepository.requireCurrent(login)
             val written = ble.writeRate(downBytes)
             ProjectAuthRepository.requireCurrent(login)
@@ -630,8 +672,14 @@ object BleShowerController {
     /**
      * 关阀并完成结算。
      *
-     * 上传未成功时尝试 [reportFail] 上报；已记账但清理未确认时不再上报失败。
-     * **这很重要**：蓝牙通道没有服务端兜底，不上报的话这一单会一直挂在预扣状态。
+     * ⚠️ 这里**绝不报 [reportFail]**，两个时机都错：
+     * - 关阀未确认：阀可能其实已关、设备已生成消费记录，此时报 fail
+     *   一旦服务端把订单作废，后续 upload 就可能被拒，账单直接丢失；
+     * - 上传未成功：消费记录明确存在，只能保留 session 重试 upload。
+     *
+     * 服务端 fail 与 upload 是否互斥未经证实，保守取舍是宁可预扣多挂
+     * 一段时间等重试/服务端超时，也不在未确认时报 fail 赌账单。
+     * reportFail 只用在「确认费率包没写进设备」的开阀放弃路径。
      */
     suspend fun closeAndSettle(
         ble: BleController,
@@ -639,10 +687,12 @@ object BleShowerController {
         loginCode: String,
         telephone: String
     ): SettleOutcome {
-        // ① 关阀
+        // 先持久化 session 再动阀：进程被杀/关阀未确认后，
+        // 小组件与监控服务还能凭落盘会话重试关阀与补结算。
+        persistSessionForRetry(session)
+        // ① 关阀。未确认时保留 session/活跃订单供重试，不报 fail。
         if (!ble.closeValve()) {
-            AppLogger.w("蓝牙关阀未确认")
-            reportFail(loginCode, telephone, session)
+            AppLogger.w("蓝牙关阀未确认，保留会话重试，不上报失败")
             return SettleOutcome.CloseFailed("关闭设备未确认，请重试")
         }
 
@@ -695,30 +745,51 @@ object BleShowerController {
         val context = try { sessionContext(session, loginCode) }
         catch (e: kotlinx.coroutines.CancellationException) { throw e }
         catch (_: Exception) { return SettleOutcome.PartialSettlement("已关闭，账户待核对，请重新登录后结算") }
-        val result = settlePending(ble, st, loginCode, telephone, context)
-        if (result !is SettleOutcome.Uploaded) {
-            reportFail(loginCode, telephone, session)
+        // 上传没确认就原样返回 PartialSettlement，session 已落盘，
+        // 下次连接（开阀 state=3/6 分支或监控补结算）重试 upload，不报 fail。
+        return settlePending(ble, st, loginCode, telephone, context)
+    }
+
+    /**
+     * 把会话落盘供重试，但不覆盖另一台设备/另一笔订单的会话
+     * （`bleSessionJson` 是单槽，覆盖了别人的重试凭据就丢了）。
+     */
+    private fun persistSessionForRetry(session: Session) {
+        if (session.consumeDate.isBlank() && session.orderNo.isBlank()) return
+        val existingJson = PrefsHelper.bleSessionJson
+        val existing = runCatching {
+            com.google.gson.Gson().fromJson(existingJson, Session::class.java)
+        }.getOrNull()
+        val sameOrder = existing != null && existing.snCode == session.snCode &&
+            (existing.orderNo.isBlank() || session.orderNo.isBlank() ||
+                existing.orderNo == session.orderNo)
+        if (existing == null || sameOrder) {
+            PrefsHelper.bleSessionJson = com.google.gson.Gson().toJson(session)
         }
-        return result
     }
 
     /**
      * 上报失败订单（`order/upload/bluetooth/fail`）。
      *
-     * 幂等性由服务端保证；本方法**不抛出**——上报失败只记日志，
-     * 不能因此把已经关好的阀又"报成失败"。
+     * **只允许在确认费率包没写进设备时调用**（设备空闲、费率包无效、
+     * pending 保存失败等开阀放弃路径）。关阀/结算未确认时调用会赌掉账单，
+     * 见 [closeAndSettle]。
+     *
+     * @return true = 服务端已确认（或没有 consumeDate、无从上报）；
+     *         false = 没确认，调用方必须保留 pending 下次重试，不能清掉。
+     *         本方法不抛出（协程取消除外）。
      */
-    private suspend fun reportFail(loginCode: String, telephone: String, session: Session) {
+    private suspend fun reportFail(loginCode: String, telephone: String, session: Session): Boolean {
         if (session.consumeDate.isBlank()) {
             AppLogger.w("跳过失败上报：没有 consumeDate（开阀时就没拿到）")
-            return
+            return true
         }
-        try {
+        return try {
             val context = sessionContext(session, loginCode)
             val signature = BleSignBuilder.signFail(loginCode, telephone, session.consumeDate)
             if (signature == null) {
                 AppLogger.w("失败上报签名失败")
-                return
+                return false
             }
             val resp = NetworkModule.apiService.bluetoothFailOrderSafe(
                 consumeDate = session.consumeDate,
@@ -726,8 +797,12 @@ object BleShowerController {
                 auth = context.fields()
             )
             AppLogger.i("失败上报${if (resp.success) "成功" else "被拒：${resp.displayMessage}"}")
+            resp.success
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
         } catch (t: Throwable) {
             AppLogger.e("失败上报异常", t)
+            false
         }
     }
 

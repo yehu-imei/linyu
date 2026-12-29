@@ -19,9 +19,13 @@ import com.hualala.linyu.utils.AppLogger
  * 任何要走 BLE 的流程，进入前 [begin]、退出时 [end]（放 `finally`）：
  *
  * ```kotlin
- * if (!BleArbiter.begin(snCode, "app")) { 提示"正在处理中"; return }
- * try { ... } finally { BleArbiter.end(snCode) }
+ * val token = BleArbiter.begin(snCode, "app") ?: run { 提示"正在处理中"; return }
+ * try { ... } finally { BleArbiter.end(token) }
  * ```
+ *
+ * [begin] 返回的令牌带**代次**：占用超时被后来者接管后，先到者手里的旧令牌
+ * 与当前持有代次不一致，它的 [end] 就不会误放后来者的锁。只比 snCode 是不够的——
+ * 同一台设备上 A 超时、B 接管、A 迟到结束时，snCode 完全相同。
  *
  * ## App 是否活着
  *
@@ -45,31 +49,47 @@ object BleArbiter {
     private var holderTag: String = ""
     private var since: Long = 0L
 
+    /** 持有代次：每次成功占用递增，令牌与它比对后才允许释放 */
+    private var generation: Long = 0L
+
+    /** 一次成功占用的凭证。只能由 [begin] 产生，[end] 时原样交回。 */
+    class Token internal constructor(
+        internal val generation: Long,
+        val snCode: String
+    )
+
     /**
      * 申请占用某台设备的蓝牙通道。
      *
      * @param snCode 设备标识
      * @param owner  占用方（`"app"` / `"widget"`），只用于日志
-     * @return true = 拿到，可以继续；false = 已被别人占着，应放弃本次操作
+     * @return 占用令牌 = 拿到，可以继续；null = 已被别人占着，应放弃本次操作
      */
     @Synchronized
-    fun begin(snCode: String, owner: String): Boolean {
+    fun begin(snCode: String, owner: String): Token? {
         val now = System.currentTimeMillis()
         val h = holder
         if (h != null && now - since < TIMEOUT_MS) {
             AppLogger.w("蓝牙操作被拒：$h 正被 $holderTag 占用，本次 $owner 请求 $snCode")
-            return false
+            return null
+        }
+        if (h != null) {
+            AppLogger.w("蓝牙占用已超时（$h / $holderTag），由 $owner 接管 $snCode")
         }
         holder = snCode
         holderTag = owner
         since = now
-        return true
+        generation++
+        return Token(generation, snCode)
     }
 
-    /** 释放占用（只在自己仍持有的时候才清，避免误放掉别人的） */
+    /**
+     * 释放占用。**只认令牌代次**：自己超时被接管后迟到调用这里，
+     * 代次对不上就什么都不做，不会误放接管者的锁。
+     */
     @Synchronized
-    fun end(snCode: String) {
-        if (holder == snCode) {
+    fun end(token: Token?) {
+        if (token != null && token.generation == generation && holder == token.snCode) {
             holder = null
             holderTag = ""
             since = 0L

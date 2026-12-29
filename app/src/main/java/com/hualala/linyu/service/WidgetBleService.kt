@@ -146,7 +146,7 @@ class WidgetBleService : Service() {
         }
 
         // 蓝牙通道互斥：App 可能正在操作同一台设备（两边同时 connectGatt 会互抢连接）
-        if (!BleArbiter.begin(snCode, "widget")) {
+        val arbiterToken = BleArbiter.begin(snCode, "widget") ?: run {
             Notifier.showOpenFailed(this, name, "该设备正在处理其他蓝牙操作，请稍候再试")
             return
         }
@@ -159,7 +159,7 @@ class WidgetBleService : Service() {
                 canStartNewOrder = { target.canStart() && RoomBindingPlugin.allows(device.deviceName.orEmpty()) }
             )
         } finally {
-            BleArbiter.end(snCode)
+            BleArbiter.end(arbiterToken)
         }
         if (NetworkModule.session().loginCode != auth.loginCode || PrefsHelper.loginCode != auth.loginCode) return
         when (outcome) {
@@ -238,7 +238,7 @@ class WidgetBleService : Service() {
         }
 
         // 蓝牙通道互斥（App 不在，但可能仍有别的蓝牙操作在跑）
-        if (!BleArbiter.begin(snCode, "widget")) {
+        val arbiterToken = BleArbiter.begin(snCode, "widget") ?: run {
             Notifier.showCloseFailed(this, name, "该设备正在处理其他蓝牙操作，请稍候再试")
             return
         }
@@ -268,7 +268,7 @@ class WidgetBleService : Service() {
             )
         } finally {
             ble.disconnect()
-            BleArbiter.end(snCode)
+            BleArbiter.end(arbiterToken)
         }
         if (target.currentOrder() == null || NetworkModule.session().loginCode != auth.loginCode ||
             PrefsHelper.loginCode != auth.loginCode
