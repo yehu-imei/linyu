@@ -474,14 +474,14 @@ class ShowerWatchService : Service() {
          * 之所以不直接在小组件里做：关阀 + 结算要 12 秒以上，
          * 超过广播 `goAsync()` 约 10 秒的预算。
          */
-        fun finishShower(context: Context, snCode: String, target: ShowerOrderTarget? = ShowerOrderTarget.capture(snCode)) {
-            if (snCode.isEmpty()) return
+        fun finishShower(context: Context, snCode: String, target: ShowerOrderTarget? = ShowerOrderTarget.capture(snCode)): Boolean {
+            if (snCode.isEmpty()) return false
             val i = Intent(context, ShowerWatchService::class.java).apply {
                 action = ACTION_FINISH
                 putExtra(EXTRA_SNCODE, snCode)
                 target?.putInto(this)
             }
-            launch(context, i, "finish")
+            return launch(context, i, "finish")
         }
 
         /**
@@ -493,13 +493,15 @@ class ShowerWatchService : Service() {
          * （`ForegroundServiceStartNotAllowedException`），这属于**预期内**的失败，
          * 降级成普通后台服务再试一次：拿不到前台待遇，但进程还活着就还能监控。
          */
-        private fun launch(context: Context, intent: Intent, tag: String) {
-            try {
+        private fun launch(context: Context, intent: Intent, tag: String): Boolean {
+            return try {
                 ContextCompat.startForegroundService(context, intent)
+                true
             } catch (e: Exception) {
                 AppLogger.w("前台服务启动被拒（$tag）：${e.javaClass.simpleName} ${e.message}，降级为普通服务")
                 runCatching { context.startService(intent) }
                     .onFailure { AppLogger.e("普通服务也起不来（$tag）", it) }
+                    .isSuccess
             }
         }
 

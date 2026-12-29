@@ -315,22 +315,35 @@ class WidgetBleService : Service() {
         private const val ACTION_CLOSE = "com.hualala.linyu.service.WIDGET_BLE_CLOSE"
 
         /** 小组件请求开阀（蓝牙表） */
-        internal fun open(context: Context, target: WidgetStartTarget, mac: String) {
+        internal fun open(context: Context, target: WidgetStartTarget, mac: String): Boolean {
             val i = Intent(context, WidgetBleService::class.java).apply {
                 action = ACTION_OPEN
                 target.putInto(this)
                 putExtra(EXTRA_MAC, mac)
             }
-            ContextCompat.startForegroundService(context, i)
+            return launch(context, i, "ble open")
         }
 
         /** 小组件请求关阀（蓝牙表） */
-        internal fun close(context: Context, target: ShowerOrderTarget) {
+        internal fun close(context: Context, target: ShowerOrderTarget): Boolean {
             val i = Intent(context, WidgetBleService::class.java).apply {
                 action = ACTION_CLOSE
                 target.putInto(this)
             }
-            ContextCompat.startForegroundService(context, i)
+            return launch(context, i, "ble close")
+        }
+
+        /** 起服务并报告成败：失败时调用方要撤销委托，不能把 busy/门闩留给没起来的服务。 */
+        private fun launch(context: Context, intent: Intent, tag: String): Boolean {
+            return try {
+                ContextCompat.startForegroundService(context, intent)
+                true
+            } catch (e: Exception) {
+                AppLogger.w("蓝牙前台服务启动被拒（$tag）：${e.javaClass.simpleName} ${e.message}，降级为普通服务")
+                runCatching { context.startService(intent) }
+                    .onFailure { AppLogger.e("普通服务也起不来（$tag）", it) }
+                    .isSuccess
+            }
         }
     }
 }

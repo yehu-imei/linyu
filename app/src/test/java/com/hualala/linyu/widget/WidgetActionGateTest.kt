@@ -3,6 +3,8 @@ package com.hualala.linyu.widget
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -15,33 +17,53 @@ class WidgetActionGateTest {
 
     @Before
     fun setUp() {
-        WidgetActionGate.release()
+        WidgetActionGate.forceReleaseForTest()
     }
 
     @After
     fun tearDown() {
-        WidgetActionGate.release()
+        WidgetActionGate.forceReleaseForTest()
     }
 
     @Test
-    fun secondAcquireFailsUntilReleased() {
-        assertTrue(WidgetActionGate.tryAcquire())
-        assertTrue(WidgetActionGate.isHeld())
-        // A double tap, a second widget, or the QS tile arriving while
-        // the first action is still running must not start another one.
-        assertFalse(WidgetActionGate.tryAcquire())
-        assertFalse(WidgetActionGate.tryAcquire())
+    fun secondAcquireFailsUntilHolderReleases() {
+        val first = WidgetActionGate.tryAcquire(nowMs = 1_000L)
+        assertNotNull(first)
+        assertTrue(WidgetActionGate.isHeld(nowMs = 1_000L))
+        assertNull(WidgetActionGate.tryAcquire(nowMs = 2_000L))
+        assertNull(WidgetActionGate.tryAcquire(nowMs = 3_000L))
 
-        WidgetActionGate.release()
-        assertFalse(WidgetActionGate.isHeld())
-        assertTrue(WidgetActionGate.tryAcquire())
+        assertTrue(WidgetActionGate.release(first))
+        assertFalse(WidgetActionGate.isHeld(nowMs = 3_000L))
+        assertNotNull(WidgetActionGate.tryAcquire(nowMs = 3_000L))
     }
 
     @Test
-    fun releaseIsIdempotent() {
-        WidgetActionGate.release()
-        WidgetActionGate.release()
-        assertTrue(WidgetActionGate.tryAcquire())
+    fun onlyTheHolderTokenCanRelease() {
+        val first = WidgetActionGate.tryAcquire(nowMs = 0L)
+        assertNotNull(first)
+        // A stale or unrelated clear must not free the holder's gate.
+        assertFalse(WidgetActionGate.release(null))
+        assertFalse(WidgetActionGate.release((first ?: 0L) + 999L))
+        assertTrue(WidgetActionGate.isHeld(nowMs = 1_000L))
+        assertNull(WidgetActionGate.tryAcquire(nowMs = 1_000L))
+    }
+
+    @Test
+    fun abandonedHoldIsTakenOverAfterTimeout() {
+        // Delegated service never started / app never finished: the
+        // gate must not leak forever and reject every later action.
+        val first = WidgetActionGate.tryAcquire(nowMs = 0L)
+        assertNotNull(first)
+        assertNull(
+            WidgetActionGate.tryAcquire(nowMs = WidgetActionGate.HOLD_TIMEOUT_MS - 1)
+        )
+        val second = WidgetActionGate.tryAcquire(nowMs = WidgetActionGate.HOLD_TIMEOUT_MS)
+        assertNotNull(second)
+        // The abandoned holder's late release must not free the new holder.
+        assertFalse(WidgetActionGate.release(first))
+        assertTrue(WidgetActionGate.isHeld(nowMs = WidgetActionGate.HOLD_TIMEOUT_MS))
+        assertTrue(WidgetActionGate.release(second))
     }
 
     @Test
@@ -54,7 +76,7 @@ class WidgetActionGateTest {
         repeat(threads) {
             pool.execute {
                 start.await()
-                if (WidgetActionGate.tryAcquire()) winners.incrementAndGet()
+                if (WidgetActionGate.tryAcquire() != null) winners.incrementAndGet()
                 done.countDown()
             }
         }

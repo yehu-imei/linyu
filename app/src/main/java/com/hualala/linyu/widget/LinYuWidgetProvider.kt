@@ -118,7 +118,7 @@ open class LinYuWidgetProvider : AppWidgetProvider() {
             // busy 只是显示状态，拦不住已经发出的广播：双击、多个小组件
             // 或磁贴并发点击时，必须先抢到互斥门闩才能执行控制动作，
             // 否则两条协程都能通过下面的 canHandle 检查、重复下单/关阀。
-            if (!WidgetActionGate.tryAcquire()) {
+            if (!WidgetBridge.tryAcquireGate()) {
                 // 不重绘：正在跑的那个动作收尾时会 renderAll。
                 // 这里若走 renderId，组件已被删除时它会 clearBusy，
                 // 反而把持有者的门闩误放掉。
@@ -153,7 +153,7 @@ open class LinYuWidgetProvider : AppWidgetProvider() {
                 if (busyStarted) {
                     finishAction(context, pending)
                 } else {
-                    WidgetActionGate.release()
+                    WidgetBridge.releaseGate()
                     pending.finish()
                 }
             }
@@ -327,7 +327,53 @@ internal object WidgetBridge {
      */
     private var delegated = false
 
-    fun markDelegated() { delegated = true }
+    /** 本入口持有的门闩 token；委托后转到 [delegatedToken]，由受托方收尾释放。 */
+    private var gateToken: Long? = null
+    private var delegatedToken: Long? = null
+
+    fun tryAcquireGate(): Boolean {
+        val token = WidgetActionGate.tryAcquire() ?: return false
+        gateToken = token
+        return true
+    }
+
+    /** 只释放本入口那枚 token，动不了后来者/受托方的门闩。 */
+    fun releaseGate() {
+        WidgetActionGate.release(gateToken)
+        gateToken = null
+    }
+
+    fun markDelegated() {
+        delegated = true
+        if (delegatedToken == null) {
+            delegatedToken = gateToken
+            gateToken = null
+        }
+    }
+
+    /** 服务启动失败时撤销委托：token 回到本入口，由 finishControlAction 收尾释放。 */
+    fun unmarkDelegated() {
+        delegated = false
+        if (gateToken == null) gateToken = delegatedToken
+        delegatedToken = null
+    }
+
+    /**
+     * 委托启动：先 markDelegated 再起服务（服务可能在启动返回前就收尾），
+     * 启动抛异常/返回 false 时清掉 delegated 并把 token 还给本入口，
+     * 否则 finishControlAction 会以为已委托而跳过收尾，门闩永久泄漏。
+     */
+    fun delegateOrRollback(launch: () -> Boolean): Boolean {
+        markDelegated()
+        val started = try {
+            launch()
+        } catch (e: Exception) {
+            AppLogger.e("Widget delegate launch failed", e)
+            false
+        }
+        if (!started) unmarkDelegated()
+        return started
+    }
 
     /** 取走「已交给服务」标记。服务自己那条路径不走广播，所以取过即清 */
     fun consumeDelegated(): Boolean {
@@ -364,10 +410,13 @@ internal object WidgetBridge {
 
     fun clearBusy() {
         busy = null
-        // 委托给前台服务（关阀 / 蓝牙开阀）或转交 App 的动作不走
-        // finishControlAction 收尾，而是由服务/App 在这里清 busy；
-        // 互斥门闩跟着一起释放，动作才算真正结束。
-        WidgetActionGate.release()
+        // 只释放委托出去的那枚 token：委托给前台服务或转交 App 的动作
+        // 由受托方在这里收尾。无关路径（旧通知、App 内停止、组件删除）
+        // 调到这里时 delegatedToken 为空，不会误放正在跑的动作的门闩；
+        // 转交 App 后若 App 没收尾，门闩靠持有超时兜底接管。
+        WidgetActionGate.release(delegatedToken)
+        delegatedToken = null
+        delegated = false
         // unknown 不清：它表示"上一次操作结果未知"，要等用户手动刷新或 App 对齐后才消
     }
 
@@ -416,13 +465,11 @@ internal object WidgetBridge {
         QuickWaterTileService.requestSync(context)
     }
 
-    /** 只重绘指定 id 的那个；没匹配到说明已被用户删除，顺手清掉它的过渡态 */
+    /** 只重绘指定 id 的那个；没匹配到说明已被用户删除，什么都不做（busy 是全局的，归持有者收尾） */
     fun renderId(context: Context, id: Int) {
-        var matched = false
         forEachWidget(context) { wid, size ->
-            if (wid == id) { render(context, id, size); matched = true }
+            if (wid == id) render(context, id, size)
         }
-        if (!matched) clearBusy()
     }
 
     /**
@@ -440,7 +487,7 @@ internal object WidgetBridge {
         val app = context.applicationContext
         // 与小组件广播共用同一把门闩：磁贴和桌面小组件并发点击时
         // 也只能有一个控制动作在跑。
-        if (!WidgetActionGate.tryAcquire()) {
+        if (!tryAcquireGate()) {
             AppLogger.i("Control action ignored, another control action is in flight: $action")
             ensureInit(app)
             renderAll(app)
@@ -468,12 +515,13 @@ internal object WidgetBridge {
         val notice = takeNotice()
         if (notice == null) {
             clearBusy()
+            releaseGate()
             renderAll(context)
             return
         }
         // 提示展示期间按钮本来就可点（用户多半想重试），门闩现在就释放，
         // 不等提示消失；延迟清提示只动 busy 显示，不再碰门闩。
-        WidgetActionGate.release()
+        releaseGate()
         renderAll(context)
         Handler(Looper.getMainLooper()).postDelayed({
             // 只在提示还挂着时清它。这几秒里用户又点了别的按钮的话，
@@ -516,10 +564,11 @@ internal object WidgetBridge {
                 // （它走的是与 App 内完全相同的 BleShowerController 流程）
                 if (PrefsHelper.isBleDevice(snCode)) {
                     AppLogger.i("Widget/Tile 检测到蓝牙表，转交 WidgetBleService 开阀 $snCode")
-                    // ⚠️ 必须 markDelegated —— 和下面「停止」同理：这次操作交给服务了，
-                    // 收尾时**不能**清 busy。busy 由 [WidgetBleService] 完成后自己清。
-                    markDelegated()
-                    WidgetBleService.open(context, target, mac)
+                    // 委托服务开阀；启动失败清 delegated、由本入口收尾，
+                    // 不能把 busy 和门闩留给一个没起来的服务。
+                    if (!delegateOrRollback { WidgetBleService.open(context, target, mac) }) {
+                        markNotice(WidgetRenderer.DisabledReason.FAILED)
+                    }
                     return
                 }
                 // ⚠️ `openValve` 的**第一步**就是网络请求（`queryUsing`），而它自己没有
@@ -620,11 +669,16 @@ internal object WidgetBridge {
                 val target = stopTarget?.takeIf { it.currentOrder() != null } ?: return
                 val snCode = target.snCode
                 AppLogger.i("Widget/Tile 请求停止 $snCode")
-                markDelegated()
-                if (PrefsHelper.isBleDevice(snCode)) {
-                    WidgetBleService.close(context, target)
-                } else {
-                    ShowerWatchService.finishShower(context, snCode, target)
+                val started = delegateOrRollback {
+                    if (PrefsHelper.isBleDevice(snCode)) {
+                        WidgetBleService.close(context, target)
+                    } else {
+                        ShowerWatchService.finishShower(context, snCode, target)
+                    }
+                }
+                if (!started) {
+                    // 服务没起来：busy 交回本入口收尾清掉，别永久转圈/占门闩
+                    AppLogger.w("Widget/Tile 停止委托启动失败 $snCode")
                 }
             }
 

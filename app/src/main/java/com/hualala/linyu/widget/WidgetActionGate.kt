@@ -1,7 +1,5 @@
 package com.hualala.linyu.widget
 
-import java.util.concurrent.atomic.AtomicBoolean
-
 /**
  * 小组件 / 控制中心磁贴控制动作的进程内互斥门闩。
  *
@@ -10,22 +8,51 @@ import java.util.concurrent.atomic.AtomicBoolean
  * 点击时，两条协程可以都通过各自的 canStart / currentOrder 检查，
  * 然后重复下单或重复关阀结算。
  *
- * 这里用一个全局 [AtomicBoolean] 做 try-acquire：第一个动作拿到门闩，
- * 后续动作直接放弃（只重绘到当前状态）；动作结束、或委托给前台服务
- * 的动作由服务收尾时释放。全局一份与 `busy` 的全局语义一致——
- * 一次只可能有一个控制动作在跑。
+ * 每次占用发一枚递增 token，只有持有者能释放：旧动作迟到的收尾、
+ * 无关路径的 clearBusy 都不能把后来者的门闩误放掉。持有超过
+ * [HOLD_TIMEOUT_MS] 视为持有者已丢失（委托的服务没起来、转交 App
+ * 后 App 没收尾等），允许后来者接管，避免门闩永久泄漏、所有
+ * 小组件动作从此被拒。全局一份与 `busy` 的全局语义一致。
  */
 internal object WidgetActionGate {
 
-    private val inFlight = AtomicBoolean(false)
+    /** 持有超时：正常开/关阀远用不了这么久，超了就是收尾丢了。 */
+    const val HOLD_TIMEOUT_MS = 180_000L
 
-    /** 尝试占用；已被占用时返回 false，调用方应放弃本次动作。 */
-    fun tryAcquire(): Boolean = inFlight.compareAndSet(false, true)
+    private var nextToken = 0L
+    private var holderToken: Long? = null
+    private var acquiredAtMs = 0L
 
-    /** 释放门闩。重复释放无副作用。 */
-    fun release() {
-        inFlight.set(false)
+    /**
+     * 尝试占用，成功返回 token、已被占用返回 null。
+     * 持有者超时未释放时接管（旧 token 随之失效）。
+     */
+    @Synchronized
+    fun tryAcquire(nowMs: Long = System.currentTimeMillis()): Long? {
+        val holder = holderToken
+        if (holder != null && nowMs - acquiredAtMs < HOLD_TIMEOUT_MS) return null
+        val token = ++nextToken
+        holderToken = token
+        acquiredAtMs = nowMs
+        return token
     }
 
-    internal fun isHeld(): Boolean = inFlight.get()
+    /** 只释放自己那枚 token；已被接管/释放时返回 false，什么都不动。 */
+    @Synchronized
+    fun release(token: Long?): Boolean {
+        if (token == null || holderToken != token) return false
+        holderToken = null
+        acquiredAtMs = 0L
+        return true
+    }
+
+    @Synchronized
+    internal fun isHeld(nowMs: Long = System.currentTimeMillis()): Boolean =
+        holderToken != null && nowMs - acquiredAtMs < HOLD_TIMEOUT_MS
+
+    @Synchronized
+    internal fun forceReleaseForTest() {
+        holderToken = null
+        acquiredAtMs = 0L
+    }
 }
