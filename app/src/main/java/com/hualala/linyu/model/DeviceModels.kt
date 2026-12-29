@@ -92,8 +92,8 @@ data class DeviceInfo(
      */
     val isDrinkingWater: Boolean get() {
         val name = deviceName.orEmpty()
-        return // ① 服务端的大类字段是权威判据，优先信它
-            bigTypeId == 5 || bigTypeName?.contains("饮") == true ||
+        // ① 服务端的大类字段是权威判据，优先信它
+        return bigTypeId == 5 || bigTypeName?.contains("饮") == true ||
             // ② 名称兜底：必须是饮水机独有的词。
             //    「饮水」「直饮」不会出现在淋浴设备上；
             //    「开水机 / 开水器」也是饮水机专用叫法。
