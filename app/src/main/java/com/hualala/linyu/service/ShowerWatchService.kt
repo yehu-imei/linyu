@@ -45,6 +45,41 @@ import com.hualala.linyu.data.SettlementEngine
 internal fun watchFinishAuthFailureShouldStop(isLoggedIn: Boolean, isRunning: Boolean): Boolean =
     !isLoggedIn || !isRunning
 
+/** 鉴权失败重试上限：15 秒一轮加退避，20 次约覆盖十几分钟的瞬时故障。 */
+internal const val WATCH_AUTH_MAX_RETRIES = 20
+
+internal enum class WatchAuthRetryDecision { STOP, RETRY, GIVE_UP }
+
+/**
+ * 鉴权失败后监控的去向（纯函数）。
+ * 永久类失败（订单属于其他账户、要去官方 App 核对等，重试多少次都一样）
+ * 和真失效直接停；瞬时失败重试，但连续失败满 [WATCH_AUTH_MAX_RETRIES]
+ * 次就放弃并通知用户，不能无上限地每 15 秒重试到天荒地老。
+ * [consecutiveFailures] 含本次失败。
+ */
+internal fun watchAuthRetryDecision(
+    isLoggedIn: Boolean,
+    isRunning: Boolean,
+    consecutiveFailures: Int,
+    permanent: Boolean
+): WatchAuthRetryDecision = when {
+    permanent || watchFinishAuthFailureShouldStop(isLoggedIn, isRunning) ->
+        WatchAuthRetryDecision.STOP
+    consecutiveFailures >= WATCH_AUTH_MAX_RETRIES -> WatchAuthRetryDecision.GIVE_UP
+    else -> WatchAuthRetryDecision.RETRY
+}
+
+/** 永久类鉴权失败：账户归属/项目变更问题，靠重试解决不了。 */
+internal fun isPermanentWatchAuthFailure(message: String?): Boolean {
+    val text = message.orEmpty()
+    return listOf("属于其他账户", "切回原账户", "官方 App", "设备信息不一致", "项目已变化")
+        .any { text.contains(it) }
+}
+
+/** 鉴权重试退避：15s 起翻倍，封顶 60s（循环本身还有一轮 15s 等待）。 */
+internal fun watchAuthBackoffMs(consecutiveFailures: Int): Long =
+    minOf(15_000L shl minOf((consecutiveFailures - 1).coerceAtLeast(0), 2), 60_000L)
+
 /**
  * 用水监控（前台服务）。
  *
@@ -179,6 +214,7 @@ class ShowerWatchService : Service() {
 
     private suspend fun watch(snCode: String) {
         AppLogger.i("ShowerWatch 开始监控 $snCode")
+        var authFailures = 0
         while (scope.isActive) {
             // 快关停了就精确等到那一刻，否则 15 秒一轮
             val remain = PrefsHelper.getAutoDisconRemain(snCode)
@@ -218,24 +254,39 @@ class ShowerWatchService : Service() {
                         continue
                     }
                 }
-                if (finish(target, status.replacingOrderOwner)) return
+                when (finish(target, status.replacingOrderOwner, authFailures + 1)) {
+                    FinishResult.Done -> return
+                    FinishResult.RetryAuth -> {
+                        authFailures++
+                        delay(watchAuthBackoffMs(authFailures))
+                    }
+                }
+            } else {
+                authFailures = 0
             }
         }
         AppLogger.i("ShowerWatch 退出监控 $snCode")
     }
 
+    private enum class FinishResult { Done, RetryAuth }
+
     /** 检测到用水结束。手动关阀正在等待确认时，继续监控，不抢先结算。 */
-    private suspend fun finish(target: ShowerOrderTarget, replacingOrderOwner: Boolean?): Boolean {
+    private suspend fun finish(
+        target: ShowerOrderTarget,
+        replacingOrderOwner: Boolean?,
+        authFailureCount: Int = 1
+    ): FinishResult {
         val snCode = target.snCode
         // 已经被别处清理过了（比如用户在 App 里手动停的）——不重复处理
         if (!ShowerController.isRunning(snCode)) {
-            return true
+            return FinishResult.Done
         }
 
         val startedAt = target.startedAtMs
         val elapsed = elapsedSec(startedAt)
         val deviceName = deviceNameFor(snCode)
-        val orderNo = target.currentOrder()?.orderNo ?: return !ShowerController.isRunning(snCode)
+        val orderNo = target.currentOrder()?.orderNo
+            ?: return if (ShowerController.isRunning(snCode)) FinishResult.RetryAuth else FinishResult.Done
         val settlementContext = try { com.hualala.linyu.data.ProjectAuthRepository.forDevice(snCode) }
         catch (e: kotlinx.coroutines.CancellationException) { throw e }
         catch (e: Exception) {
@@ -245,20 +296,35 @@ class ShowerWatchService : Service() {
             // 监控永久退出，订单卡「使用中」、结算通知不发，直到用户打开 App。
             // 仍登录且订单还在就返回 false，下一轮（15 秒后）重新查订单再重试；
             // 真失效（已登出 / 订单已被别处清理）才停，和上面几条提前返回一致。
-            val stop = watchFinishAuthFailureShouldStop(
+            val decision = watchAuthRetryDecision(
                 isLoggedIn = PrefsHelper.isLoggedIn,
-                isRunning = ShowerController.isRunning(snCode)
+                isRunning = ShowerController.isRunning(snCode),
+                consecutiveFailures = authFailureCount,
+                permanent = isPermanentWatchAuthFailure(e.message)
             )
             AppLogger.w(
-                "ShowerWatch 结算鉴权失败 $snCode: ${e.message}，" +
-                    if (stop) "登录/订单已失效，退出监控" else "保留监控，下一轮重试"
+                "ShowerWatch 结算鉴权失败 $snCode（第 $authFailureCount 次）: ${e.message}，" +
+                    when (decision) {
+                        WatchAuthRetryDecision.STOP -> "永久失败或登录/订单已失效，退出监控"
+                        WatchAuthRetryDecision.GIVE_UP -> "重试已达上限，退出监控并通知用户"
+                        WatchAuthRetryDecision.RETRY -> "保留监控，退避后重试"
+                    }
             )
-            return stop
+            if (decision == WatchAuthRetryDecision.GIVE_UP) {
+                Notifier.showCloseUnconfirmed(this, deviceName)
+            }
+            return if (decision == WatchAuthRetryDecision.RETRY) {
+                FinishResult.RetryAuth
+            } else {
+                FinishResult.Done
+            }
         }
 
         // ⚠️ 顺序要紧：先清本地状态，小组件的 isRunning() 才会变 false。
         // 以前没有这一步，所以自动关停后小组件永远停在「使用中」。
-        if (!ShowerController.markFinishedFromWatch(target)) return !ShowerController.isRunning(snCode)
+        if (!ShowerController.markFinishedFromWatch(target)) {
+            return if (ShowerController.isRunning(snCode)) FinishResult.RetryAuth else FinishResult.Done
+        }
         finishingCount.incrementAndGet()
         // 旧账单结算期间，同一设备的新订单也能注册自己的监控。
         currentCoroutineContext()[Job]?.let { watchJobs.remove(snCode, it) }
@@ -290,7 +356,7 @@ class ShowerWatchService : Service() {
         } finally {
             finishingCount.decrementAndGet()
         }
-        return true
+        return FinishResult.Done
     }
 
     /**
