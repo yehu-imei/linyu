@@ -243,22 +243,26 @@ object BleShowerController {
                 } else if (st.state != 1) {
                     return OpenOutcome.Failed("原订单无法确认，请在官方客户端核对")
                 } else {
-                    // 服务端能确认「当前使用中的订单」时，要求它就是本地这一条；确认不了
-                    // （部分项目 queryUsing 对正在出水的表返回 data=null）时按本地记录恢复，
-                    // 否则订单号没下发时用户永远进不了用水页，也就没法关阀。
-                    val confirmedOrderNo = queryCurrentOrder()?.ownedOrderNo(device.snCode)
-                    if (confirmedOrderNo != null && original.orderNo.isNotBlank() &&
-                        confirmedOrderNo != original.orderNo
-                    ) {
+                    // 服务端能确认「当前使用中的订单」时，要求它就是本地这一条；明确回
+                    // 「他人使用中」同样是反证，不能恢复。确认不了（部分项目 queryUsing
+                    // 对正在出水的表返回 data=null）时按本地记录恢复，否则订单号没下发时
+                    // 用户永远进不了用水页，也就没法关阀。
+                    val server = queryCurrentOrder()
+                    if (bleServerContradictsResume(device.snCode, original.orderNo, server)) {
                         ble.disconnect()
                         return OpenOutcome.Recovered("原订单已被替换，请核对设备")
                     }
                     if (restoreTarget.currentOrder() == null) {
                         return OpenOutcome.Failed("原订单已结束")
                     }
-                    AppLogger.i("蓝牙恢复用水：orderNo=${original.orderNo.ifBlank { "服务端未返回" }}")
+                    // 本地订单号为空、但服务端确认了属于当前账户的订单号时用服务端的，
+                    // 后面的关阀/结算才有凭据。
+                    val resumedOrderNo = original.orderNo.ifBlank {
+                        server?.ownedOrderNo(device.snCode).orEmpty()
+                    }
+                    AppLogger.i("蓝牙恢复用水：orderNo=${resumedOrderNo.ifBlank { "服务端未返回" }}")
                     return OpenOutcome.Resumed(Session(
-                        device.snCode, connectAddress, st.protocolType, st.randomNumber, "", original.orderNo,
+                        device.snCode, connectAddress, st.protocolType, st.randomNumber, "", resumedOrderNo,
                         context.projectId, context.accountId, login.owner
                     ))
                 }
@@ -340,23 +344,54 @@ object BleShowerController {
 
             // state != 0 说明设备不是空闲
             if (st.state != 0) {
-                if (!forceReplace && ShowerController.isRunning(device.snCode) &&
-                    st.state != STATE_PENDING_SETTLE && st.state != STATE_PENDING_SETTLE_ALT
+                // 「点开始时发现设备已在出水」不等于「是自己的订单在出水」：本地活跃
+                // 订单可能是上一账号留下的、账户对不上的，或者早就结束了、现在出水
+                // 的是室友的新订单。只凭本地有一条记录就恢复，点停止会关掉对方的阀、
+                // 结算按旧订单悬空。所以恢复前先验归属（见 BleResumePolicy），
+                // 验不过就落到下面的「占用中」处理，不接管会话。
+                val localOrder = ShowerController.activeOrderFor(device.snCode)
+                if (!forceReplace && st.state == 1 && localOrder != null &&
+                    localBleOrderBelongsTo(localOrder, device.snCode, login.owner,
+                        context.projectId, context.accountId)
                 ) {
-                    // 本地有这台设备的活跃订单 → 是「恢复」场景：上一次没关干净 / App 被杀过，
-                    // 设备其实在为自己出水。别当成「别人在用」报错，直接沿用当前会话进入
-                    // 使用页——上层会保留这条 BLE 连接，让用户能关阀。
-                    AppLogger.i("蓝牙设备已在用水（state=${st.state}），判定为恢复，直接进入使用页")
-                    return OpenOutcome.Resumed(
-                        Session(
-                            snCode = device.snCode,
-                            mac = connectAddress,
-                            protocolType = st.protocolType,
-                            randomNumber = st.randomNumber,
-                            consumeDate = "",   // 恢复没重新走 rateOrder，拿不到；只有失败上报才用
-                            orderNo = ShowerController.activeOrderFor(device.snCode)?.orderNo ?: ""
+                    val server = queryCurrentOrder()
+                    // 查询期间本地订单被换掉/清掉时也不能恢复，身份对不上就按占用处理。
+                    if (!bleServerContradictsResume(device.snCode, localOrder.orderNo, server) &&
+                        ShowerController.activeOrderFor(device.snCode) == localOrder
+                    ) {
+                        // 本地订单号为空、但服务端确认了属于当前账户的订单号时回填，
+                        // 后面的关阀/结算才有凭据；顺带把账户上下文补齐落盘。
+                        val confirmedOrderNo = server?.ownedOrderNo(device.snCode)
+                        val resumedOrderNo = localOrder.orderNo.ifBlank { confirmedOrderNo.orEmpty() }
+                        if (localOrder.orderNo.isBlank() && confirmedOrderNo != null) {
+                            ActiveOrderRepository.update { list ->
+                                val i = list.indexOfFirst { it.snCode == device.snCode }
+                                if (i >= 0 && list[i] == localOrder) {
+                                    list[i] = localOrder.copy(
+                                        orderNo = confirmedOrderNo,
+                                        projectId = context.projectId,
+                                        accountId = context.accountId,
+                                        authOwner = login.owner
+                                    )
+                                }
+                            }
+                        }
+                        AppLogger.i("蓝牙设备已在用水（state=${st.state}），本地订单归属确认，判定为恢复")
+                        return OpenOutcome.Resumed(
+                            Session(
+                                snCode = device.snCode,
+                                mac = connectAddress,
+                                protocolType = st.protocolType,
+                                randomNumber = st.randomNumber,
+                                consumeDate = "",   // 恢复没重新走 rateOrder，拿不到；只有失败上报才用
+                                orderNo = resumedOrderNo,
+                                projectId = context.projectId,
+                                accountId = context.accountId,
+                                authOwner = login.owner
+                            )
                         )
-                    )
+                    }
+                    AppLogger.w("蓝牙设备已在用水，但本地订单无法确认是当前订单，按占用处理")
                 }
 
                 // state=3/6 且非强制换单：保持原有两步补结算逻辑（也可在补结算后重连）
