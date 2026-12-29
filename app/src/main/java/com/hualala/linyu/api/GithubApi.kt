@@ -127,7 +127,7 @@ object GithubApi {
         val json = getJson("/repos/$REPO/releases?per_page=10") ?: return emptyList()
         return try {
             JsonParser.parseString(json).asJsonArray
-                .map { el -> parseRelease(el.asJsonObject) }
+                .mapNotNull { el -> (el as? JsonObject)?.let(::parseRelease) }
                 .filterNot { it.prerelease }
         } catch (e: Exception) {
             AppLogger.e("解析 GitHub releases 失败", e)
@@ -135,24 +135,37 @@ object GithubApi {
         }
     }
 
-    internal fun parseRelease(o: JsonObject): GithubRelease = GithubRelease(
-        tagName = o.stringOrEmpty("tag_name"),
-        // Release 没填标题/正文时 GitHub 返回 "name": null / "body": null，
-        // 必须按空字符串处理，不能让整条 Release（乃至整个列表）解析失败
-        name = o.stringOrEmpty("name"),
-        body = o.stringOrEmpty("body"),
-        publishedAt = o.stringOrEmpty("published_at"),
-        htmlUrl = o.stringOrEmpty("html_url"),
-        prerelease = o.booleanOrFalse("prerelease"),
-        assets = (o.get("assets") as? JsonArray)?.mapNotNull { el ->
-            val a = el as? JsonObject ?: return@mapNotNull null
-            val url = a.stringOrNull("browser_download_url")
-            val name = a.stringOrNull("name")
-            // 没有下载直链的附件直接跳过——没它就没法下载
-            if (url.isNullOrEmpty() || name.isNullOrEmpty()) null
-            else GithubAsset(name, url, a.longOrZero("size"))
-        } ?: emptyList()
-    )
+    /**
+     * 解析一条 Release；tag 为空、或 prerelease 不是布尔（字符串 "true"
+     * 这类）时返回 null 滤掉——前者没法比版本/拼下载链，后者若按
+     * false 处理会把预发布误报成正式版提示所有人更新。prerelease 为
+     * JSON null/缺失仍按 false（既有口径）。
+     */
+    internal fun parseRelease(o: JsonObject): GithubRelease? {
+        if (o.stringOrEmpty("tag_name").isBlank()) return null
+        val prereleaseElement = o.get("prerelease")
+        if (prereleaseElement != null && !prereleaseElement.isJsonNull &&
+            !(prereleaseElement.isJsonPrimitive && prereleaseElement.asJsonPrimitive.isBoolean)
+        ) return null
+        return GithubRelease(
+            tagName = o.stringOrEmpty("tag_name"),
+            // Release 没填标题/正文时 GitHub 返回 "name": null / "body": null，
+            // 必须按空字符串处理，不能让整条 Release（乃至整个列表）解析失败
+            name = o.stringOrEmpty("name"),
+            body = o.stringOrEmpty("body"),
+            publishedAt = o.stringOrEmpty("published_at"),
+            htmlUrl = o.stringOrEmpty("html_url"),
+            prerelease = o.booleanOrFalse("prerelease"),
+            assets = (o.get("assets") as? JsonArray)?.mapNotNull { el ->
+                val a = el as? JsonObject ?: return@mapNotNull null
+                val url = a.stringOrNull("browser_download_url")
+                val name = a.stringOrNull("name")
+                // 没有下载直链的附件直接跳过——没它就没法下载
+                if (url.isNullOrEmpty() || name.isNullOrEmpty()) null
+                else GithubAsset(name, url, a.longOrZero("size"))
+            } ?: emptyList()
+        )
+    }
 
     /** 仓库信息；失败返回 null */
     suspend fun fetchRepoInfo(): GithubRepoInfo? {

@@ -15,7 +15,7 @@ import org.junit.Test
 class GithubApiTest {
 
     private fun parseRelease(json: String): GithubRelease =
-        GithubApi.parseRelease(JsonParser.parseString(json).asJsonObject)
+        requireNotNull(GithubApi.parseRelease(JsonParser.parseString(json).asJsonObject))
 
     @Test
     fun `release without title and body still parses`() {
@@ -87,6 +87,19 @@ class GithubApiTest {
         assertEquals(1, release.assets.size)
         assertEquals("linyu-v3.3.0.apk", release.assets.single().name)
         assertEquals(0L, release.assets.single().sizeBytes)
+    }
+
+    @Test
+    fun `release with blank tag or non-boolean prerelease is filtered out`() {
+        fun raw(json: String) =
+            GithubApi.parseRelease(JsonParser.parseString(json).asJsonObject)
+        assertNull(raw("{\"tag_name\": \"\", \"prerelease\": false}"))
+        assertNull(raw("{\"tag_name\": null, \"prerelease\": false}"))
+        assertNull(raw("{\"prerelease\": false}"))
+        // A string "true" must not be read as a stable release.
+        assertNull(raw("{\"tag_name\": \"v3.3.0\", \"prerelease\": \"true\"}"))
+        assertNull(raw("{\"tag_name\": \"v3.3.0\", \"prerelease\": 1}"))
+        assertTrue(raw("{\"tag_name\": \"v3.3.0\", \"prerelease\": true}")?.prerelease == true)
     }
 
     @Test
