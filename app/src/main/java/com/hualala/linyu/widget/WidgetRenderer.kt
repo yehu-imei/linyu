@@ -265,6 +265,7 @@ object WidgetRenderer {
      * | 空闲 | 玻璃灰 | 电源 | 开阀 |
      * | 使用中 | 蓝 | 停止方块 | 关阀 |
      * | 他人使用中 | 橙 | 锁 | 仍是开阀（服务端会拒绝，然后弹占用提示） |
+     * | 开阀结果未知 | 玻璃灰（小字「点此刷新」） | 电源 | 只读对账刷新，不重新开阀 |
      * | 未登录 / 还没选过设备 | 玻璃灰 | 电源 | 打开 App |
      */
     private fun buildTile(
@@ -282,9 +283,14 @@ object WidgetRenderer {
 
         // 「正在开阀 / 关阀」是**过程**（要等好几秒）→ 盖一层转圈。
         // 「开阀失败」「他人使用中」「切换失败」是**结果** → 不转圈，改把瓷砖上的小字换掉。
-        // 用 DisabledReason.isNotice 判断，别再手写枚举名单——加一个失败原因就会漏一处
+        // UNKNOWN 同样不是过程：开阀已经结束、只是结果没确认，必须停下转圈
+        // 并把点击还给用户去对账刷新（actionIntent 会发 ACTION_REFRESH），
+        // 否则 1x1 会永久转圈且点不动，看起来像卡死。
+        // 注意不能靠把 UNKNOWN 加进 isNotice 解决——actionIntent 先判
+        // isNotice，那样点击会变成重新开阀，可能重复下单。
         val noticeOnly = disabled?.isNotice == true
-        val spinning = disabled != null && !noticeOnly
+        val unknown = disabled == DisabledReason.UNKNOWN
+        val spinning = tileSpinning(disabled)
 
         // 空闲那块是三种情况共用的（真·空闲 / 未登录 / 没选过设备 / 一次失败提示），
         // 只有顶上的字不同——「未登录」的时候写「空闲」会让人以为能直接开阀。
@@ -293,6 +299,9 @@ object WidgetRenderer {
         // 「账户异常，请检查账户信息」——瓷砖上只有一行 8sp 的位置，长句子放不下，
         // 缩短版本总比截成半句强。详细原因由 App 内的弹窗负责。
         val idleLabel = when {
+            // UNKNOWN 显示「点此刷新」，和 2x2/2x4 面板文案一致；
+            // 若仍写「空闲」，用户会以为点下去是开阀。
+            unknown -> disabled!!.shortText
             noticeOnly -> disabled!!.shortText
             state is WidgetState.LoggedOut -> context.getString(R.string.widget_1x1_state_logged_out)
             state is WidgetState.NoDevice -> context.getString(R.string.widget_1x1_state_no_device)
@@ -343,6 +352,16 @@ object WidgetRenderer {
 
         return views
     }
+
+    /**
+     * 1x1 瓷砖是否盖转圈层。
+     *
+     * 只有真正在进行的过程（开启 / 关闭 / 刷新 / 切换）才转圈；
+     * 结果提示（[DisabledReason.isNotice]）和 UNKNOWN（结果未知、
+     * 等用户点刷新对账）都必须把瓷砖和点击还给用户。
+     */
+    internal fun tileSpinning(disabled: DisabledReason?): Boolean =
+        disabled != null && !disabled.isNotice && disabled != DisabledReason.UNKNOWN
 
     // ── 头部：状态点 + 设备名 + 状态徽章 ──
 
