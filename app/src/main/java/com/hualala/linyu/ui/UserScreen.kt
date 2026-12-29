@@ -2,6 +2,7 @@ package com.hualala.linyu.ui
 
 import android.content.Intent
 import android.os.Build
+import android.os.SystemClock
 import android.provider.Settings
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -1413,11 +1414,23 @@ private fun ChangePhoneDialog(viewModel: MainViewModel?, onDismiss: () -> Unit) 
     var countdownPhone by remember { mutableStateOf<String?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
     val currentPhone = account.telephone
+    // 冷却按点击时刻的 deadline 算（与登录页共用 LoginSmsRequests）：
+    // 以前等响应回来才从 60 递减，网络慢几秒就晚报几秒，delay 误差还会累积漂移。
+    val smsRequests = remember { LoginSmsRequests() }
 
-    LaunchedEffect(countdownPhone) {
-        if (countdownPhone != null) {
-            while (countdown > 0) { delay(1000); countdown-- }
-            countdownPhone = null
+    // 显示值只由 deadline 推导；换了输入号码就显示那个号码自己的冷却状态。
+    LaunchedEffect(countdownPhone, newPhone) {
+        while (true) {
+            val now = SystemClock.elapsedRealtime()
+            val deadline = smsRequests.deadlineMs(newPhone)
+            countdown = smsRequests.status(newPhone, now).secondsLeft
+            if (deadline == null || countdown <= 0) {
+                // 复位触发键，否则同号码再发时 LaunchedEffect 的 key 没变、不会重启 tick
+                countdownPhone = null
+                break
+            }
+            // 睡到下一次秒数变化即可；deadline 不变，睡过头也不会漂移
+            delay(CountdownDeadline.millisUntilNextSecond(deadline, now).coerceAtLeast(1L))
         }
     }
 
@@ -1468,25 +1481,36 @@ private fun ChangePhoneDialog(viewModel: MainViewModel?, onDismiss: () -> Unit) 
                                 return@Button
                             }
                             val destination = newPhone
+                            // 点击即起算冷却；发送失败时 complete(false) 回滚，不白等 60 秒
+                            val request = smsRequests.begin(
+                                destination, 0L, SystemClock.elapsedRealtime()
+                            ) ?: return@Button
                             sending = true; error = null
                             code = ""
                             issuedPhone = null
+                            countdownPhone = destination
+                            countdown = smsRequests.status(
+                                destination, SystemClock.elapsedRealtime()
+                            ).secondsLeft
                             scope.launch {
                                 try {
                                     val result = AuthRepository.sendSmsCode(destination, typeId = 5)
+                                    smsRequests.complete(request, result.isSuccess)
                                     ensureActive()
                                     val updatedSessionError = accountDialogSessionError(account, viewModel)
                                     if (updatedSessionError != null) {
                                         error = updatedSessionError
                                     } else if (result.isSuccess) {
-                                        countdown = 60
-                                        countdownPhone = destination
                                         if (destination == newPhone) issuedPhone = destination
                                     } else if (destination == newPhone) {
                                         error = UserFeedback.smsSendMessage(result.exceptionOrNull()?.message)
                                     }
                                 } finally {
                                     sending = false
+                                    // 失败回滚后立刻刷新，别等 tick 醒来才恢复可点
+                                    countdown = smsRequests.status(
+                                        newPhone, SystemClock.elapsedRealtime()
+                                    ).secondsLeft
                                 }
                             }
                         },
@@ -1583,8 +1607,27 @@ private fun ChangePasswordDialog(viewModel: MainViewModel?, onDismiss: () -> Uni
     var issuedPhone by remember { mutableStateOf<String?>(null) }
     var sending by remember { mutableStateOf(false) }
     var countdown by remember { mutableStateOf(0) }
+    var countdownPhone by remember { mutableStateOf<String?>(null) }
     var submitting by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
+    // 同更换手机号：点击即按 deadline 起算，失败回滚，不做递减计数
+    val smsRequests = remember { LoginSmsRequests() }
+
+    LaunchedEffect(countdownPhone) {
+        if (countdownPhone == null) return@LaunchedEffect
+        while (true) {
+            val now = SystemClock.elapsedRealtime()
+            val deadline = smsRequests.deadlineMs(currentPhone)
+            countdown = smsRequests.status(currentPhone, now).secondsLeft
+            if (deadline == null || countdown <= 0) {
+                // 复位触发键，否则同号码再发时 LaunchedEffect 的 key 没变、不会重启 tick
+                countdownPhone = null
+                break
+            }
+            delay(CountdownDeadline.millisUntilNextSecond(deadline, now).coerceAtLeast(1L))
+        }
+    }
+
     PasswordChangeDialogFrame(
         onDismissRequest = { if (!submitting) onDismiss() },
         title = { Text("修改密码", fontWeight = FontWeight.Bold) },
@@ -1619,26 +1662,35 @@ private fun ChangePasswordDialog(viewModel: MainViewModel?, onDismiss: () -> Uni
                                         error = sessionError
                                         return@Button
                                     }
+                                    val request = smsRequests.begin(
+                                        currentPhone, 0L, SystemClock.elapsedRealtime()
+                                    ) ?: return@Button
                                     sending = true
                                     error = null
                                     code = ""
                                     issuedPhone = null
+                                    countdownPhone = currentPhone
+                                    countdown = smsRequests.status(
+                                        currentPhone, SystemClock.elapsedRealtime()
+                                    ).secondsLeft
                                     scope.launch {
                                         try {
                                             val result = AuthRepository.sendSmsCode(currentPhone, typeId = 2)
+                                            smsRequests.complete(request, result.isSuccess)
                                             ensureActive()
                                             val updatedSessionError = accountDialogSessionError(account, viewModel)
                                             if (updatedSessionError != null) {
                                                 if (smsMode) error = updatedSessionError
                                             } else if (result.isSuccess) {
                                                 issuedPhone = currentPhone
-                                                countdown = 60
-                                                while (countdown > 0) { delay(1000); countdown-- }
                                             } else if (smsMode) {
                                                 error = UserFeedback.smsSendMessage(result.exceptionOrNull()?.message)
                                             }
                                         } finally {
                                             sending = false
+                                            countdown = smsRequests.status(
+                                                currentPhone, SystemClock.elapsedRealtime()
+                                            ).secondsLeft
                                         }
                                     }
                                 },

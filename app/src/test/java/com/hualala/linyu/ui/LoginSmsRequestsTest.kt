@@ -55,4 +55,29 @@ class LoginSmsRequestsTest {
         assertTrue(requests.complete(new, succeeded = false))
         assertNotNull(requests.begin("first", 2, 2_000L))
     }
+
+    @Test fun `deadline is exposed for ticking and cleared on failure rollback`() {
+        val requests = LoginSmsRequests()
+        val request = requireNotNull(requests.begin("first", 1, 1_000L))
+        assertEquals(61_000L, requests.deadlineMs("first"))
+        assertTrue(requests.complete(request, succeeded = false))
+        assertNull(requests.deadlineMs("first"))
+        assertEquals(0, requests.status("first", 2_000L).secondsLeft)
+    }
+
+    @Test fun `countdown deadline rounds up and expires exactly at the deadline`() {
+        // 还剩 0.2 秒显示 1，到期立刻 0——不能显示有时间却已经过期
+        assertEquals(1, CountdownDeadline.secondsLeft(10_000L, 9_800L))
+        assertEquals(1, CountdownDeadline.secondsLeft(10_000L, 9_000L))
+        assertEquals(2, CountdownDeadline.secondsLeft(10_000L, 8_999L))
+        assertEquals(0, CountdownDeadline.secondsLeft(10_000L, 10_000L))
+        assertEquals(0, CountdownDeadline.secondsLeft(10_000L, 10_500L))
+    }
+
+    @Test fun `millis until next second aligns ticks to the deadline`() {
+        assertEquals(200L, CountdownDeadline.millisUntilNextSecond(10_000L, 9_800L))
+        assertEquals(1_000L, CountdownDeadline.millisUntilNextSecond(10_000L, 9_000L))
+        assertEquals(999L, CountdownDeadline.millisUntilNextSecond(10_000L, 8_001L))
+        assertEquals(0L, CountdownDeadline.millisUntilNextSecond(10_000L, 10_000L))
+    }
 }

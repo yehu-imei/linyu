@@ -208,6 +208,9 @@ object PrefsHelper {
                 // 学号和余额是账号数据，换账号必须清掉，否则会显示上一任的
                 .remove("userStudentId").remove("campusBalance").remove("campusBalanceTime")
                 .remove("walletBalance")
+                // 学校名是上一任账号的项目名，不清的话换学校登录后、
+                // 新项目名拉回来之前（甚至拉不到时）一直显示旧学校
+                .remove("schoolName")
                 .remove("manualBalance").remove("manualBalanceTime")
             prefs.all.keys
                 .filter {

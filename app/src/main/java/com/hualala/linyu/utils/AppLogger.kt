@@ -180,7 +180,22 @@ object AppLogger {
         flush()
         val f = logFile ?: return 0
         return synchronized(fileLock) {
-            runCatching { f.readLines().size }.getOrDefault(0)
+            // 流式数换行，不把整个文件读成 List<String>（文件上限 2MB，
+            // 在主线程上 readLines 足以卡一帧以上）
+            runCatching {
+                var count = 0
+                var lastByte = -1
+                f.inputStream().use { input ->
+                    val buf = ByteArray(64 * 1024)
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n < 0) break
+                        for (i in 0 until n) if (buf[i] == '\n'.code.toByte()) count++
+                        if (n > 0) lastByte = buf[n - 1].toInt()
+                    }
+                }
+                if (lastByte != -1 && lastByte != '\n'.code) count + 1 else count
+            }.getOrDefault(0)
         }
     }
 
@@ -200,14 +215,62 @@ object AppLogger {
         flush()
         val f = logFile ?: return emptyList()
         return synchronized(fileLock) {
-            runCatching {
-                // 导出时顺手清洗旧日志文件里历史遗留的原始 req/resp 续行、R8 混淆取消堆栈并二次脱敏（对齐 iOS LogRedactor.exportLines）
-                val cleaned = f.readLines()
-                    .filterNot { legacyNoiseLine.containsMatchIn(it) }
-                    .map(::mask)
-                if (cleaned.size <= maxLines) cleaned else cleaned.takeLast(maxLines)
-            }.getOrDefault(emptyList())
+            runCatching { readTailLines(f, maxLines) }.getOrDefault(emptyList())
         }
+    }
+
+    /**
+     * 只读文件**尾部**若干字节取最后 [maxLines] 行，不再 `readLines()` 整份读。
+     *
+     * 以前名叫 tailLines、实际把上限 2MB 的整个文件读进内存再过滤，
+     * 还全程占着 [fileLock]——导出在主线程上点一下就冻结，还挡住后台写日志。
+     * 现在从尾部按块往前扩：先读一小块，清洗（去历史噪声行 + 二次脱敏，
+     * 对齐 iOS LogRedactor.exportLines）后够 [maxLines] 行就停；
+     * 不够（尾部全是噪声行）才翻倍往前读，最坏才读到文件头。
+     * 调用方仍应放到 IO 线程，见 LogViewerDialog 的导出。
+     */
+    internal fun readTailLines(f: File, maxLines: Int): List<String> {
+        if (maxLines <= 0 || !f.exists()) return emptyList()
+        val fileLength = f.length()
+        if (fileLength <= 0L) return emptyList()
+        var chunkBytes = maxOf(64L * 1024, maxLines * 512L)
+        while (true) {
+            val start = maxOf(0L, fileLength - chunkBytes)
+            val bytes = ByteArray((fileLength - start).toInt())
+            RandomAccessFile(f, "r").use { raf ->
+                raf.seek(start)
+                raf.readFully(bytes)
+            }
+            // start 不在文件头时，第一行多半是被截断的半行，丢到第一个换行之后
+            // （按字节找换行不会切坏 UTF-8 多字节字符，理由同 truncateKeepTail）
+            var offset = 0
+            if (start > 0) {
+                val firstNewline = bytes.indexOf('\n'.code.toByte())
+                if (firstNewline < 0) {
+                    // 整块没有换行（一行超长）：往前扩到能找到行边界为止
+                    if (start == 0L) break
+                    chunkBytes *= 2
+                    continue
+                }
+                offset = firstNewline + 1
+            }
+            val text = String(bytes, offset, bytes.size - offset, Charsets.UTF_8)
+            if (text.isEmpty() && start > 0) {
+                // 块里只有一个换行（上一行超长）：往前扩，别把空串当一行
+                chunkBytes *= 2
+                continue
+            }
+            val cleaned = text.split('\n')
+                .let { lines -> if (text.endsWith('\n')) lines.dropLast(1) else lines }
+                .map { it.removeSuffix("\r") }
+                .filterNot { legacyNoiseLine.containsMatchIn(it) }
+                .map(::mask)
+            if (cleaned.size >= maxLines || start == 0L) {
+                return if (cleaned.size <= maxLines) cleaned else cleaned.takeLast(maxLines)
+            }
+            chunkBytes *= 2
+        }
+        return emptyList()
     }
 
     /** 清空内存与文件日志 */

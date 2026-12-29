@@ -29,7 +29,9 @@ import com.hualala.linyu.utils.MoneyFormat
  *
  * @param amount 要扣的金额。**传 null 表示金额无法识别**（服务端给的是字符串，
  *               出现过解析不出来的情况）——这时确认按钮会禁用。
- *               对着一个「¥ 0.00」点头确认，比不让他扣还糟糕。
+ *               NaN / Infinity / 0 / 负数同样按无法识别处理（见
+ *               [MoneyFormat.deductibleAmount]）：对着一个「¥NaN」或
+ *               「¥ 0.00」点头确认，比不让他扣还糟糕。
  * @param detail 补充说明：单笔放时间，批量放「共 N 笔」
  */
 @Composable
@@ -39,7 +41,8 @@ fun DeductConfirmDialog(
     onConfirm: () -> Unit,
     onDismiss: () -> Unit
 ) {
-    val known = amount != null
+    val validAmount = MoneyFormat.deductibleAmount(amount)
+    val known = validAmount != null
 
     ScreenCenteredAlertDialog(
         onDismissRequest = onDismiss,
@@ -49,7 +52,7 @@ fun DeductConfirmDialog(
                 Text("将从校园卡中扣除：", color = AppColors.TextSecondary, fontSize = 13.sp)
                 Spacer(Modifier.height(8.dp))
                 Text(
-                    if (known) MoneyFormat.withSymbol(amount) else "金额无法确认",
+                    if (validAmount != null) MoneyFormat.withSymbol(validAmount) else "金额无法确认",
                     fontSize = 22.sp, fontWeight = FontWeight.Bold,
                     color = if (known) AppColors.Danger else AppColors.TextSecondary
                 )

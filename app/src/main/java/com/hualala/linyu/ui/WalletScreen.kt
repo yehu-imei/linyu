@@ -301,7 +301,8 @@ fun WalletScreen(viewModel: MainViewModel) {
     // 按钮在列表里很小一颗，误触的代价是真金白银。
     pendingDeduct?.let { (date, money) ->
         DeductConfirmDialog(
-            amount = money.toDoubleOrNull(),
+            // NaN/Infinity 能被 toDoubleOrNull 解析出来，必须再过一遍有限且 >0
+            amount = MoneyFormat.deductibleAmount(money),
             detail = date,
             onConfirm = {
                 pendingDeduct = null

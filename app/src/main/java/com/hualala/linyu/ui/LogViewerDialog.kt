@@ -28,7 +28,11 @@ import androidx.compose.ui.window.Dialog
 import androidx.core.content.FileProvider
 import com.hualala.linyu.utils.AppLogger
 import com.hualala.linyu.ui.theme.AppColors
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 
 /**
@@ -41,6 +45,12 @@ fun LogViewerDialog(onDismiss: () -> Unit) {
     val scrollState = rememberScrollState()
     val density = LocalDensity.current
     val scope = rememberCoroutineScope()
+    var exporting by remember { mutableStateOf(false) }
+    // 弹窗关掉后异步导出不能再把分享面板拉起来
+    val alive = remember { mutableStateOf(true) }
+    DisposableEffect(Unit) {
+        onDispose { alive.value = false }
+    }
     // 固定高度（屏幕 85%），避免日志数量变化时弹窗高度"突然伸展"
     val config = LocalConfiguration.current
     val dialogHeight = (config.screenHeightDp * 0.85f).dp
@@ -136,16 +146,36 @@ fun LogViewerDialog(onDismiss: () -> Unit) {
                     horizontalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
                     OutlinedButton(
-                        onClick = { AppLogger.clear(); logs = emptyList() },
+                        // clear() 会 flush 并等文件锁，放 IO 线程免得主线程冻结
+                        onClick = {
+                            scope.launch {
+                                withContext(Dispatchers.IO) { AppLogger.clear() }
+                                if (alive.value) logs = emptyList()
+                            }
+                        },
                         modifier = Modifier.weight(1f),
                         shape = RoundedCornerShape(12.dp)
                     ) { Text("清空") }
                     Button(
-                        onClick = { exportLogs(context) },
+                        onClick = {
+                            if (exporting) return@Button
+                            exporting = true
+                            scope.launch {
+                                try {
+                                    val file = prepareLogExport(context)
+                                    // 导出期间弹窗已关：别在用户离开后突然拉起分享
+                                    ensureActive()
+                                    if (file != null && alive.value) shareFile(context, file)
+                                } finally {
+                                    exporting = false
+                                }
+                            }
+                        },
+                        enabled = !exporting,
                         modifier = Modifier.weight(1f),
                         shape = RoundedCornerShape(12.dp),
                         colors = ButtonDefaults.buttonColors(containerColor = AppColors.Accent)
-                    ) { Text("导出/分享", color = Color.White) }
+                    ) { Text(if (exporting) "导出中…" else "导出/分享", color = Color.White) }
                 }
             }
         }
@@ -160,8 +190,14 @@ fun LogViewerDialog(onDismiss: () -> Unit) {
  */
 private const val EXPORT_MAX_LINES = 500
 
-/** 通过 FileProvider 导出日志，调起系统分享（微信/QQ 等） */
-fun exportLogs(context: Context) {
+/**
+ * 在 IO 线程准备导出文件（读尾部日志 + 写临时文件），分享由调用方在
+ * 主线程、确认弹窗还开着之后再拉起。
+ *
+ * 以前整条链都在主线程同步跑：tailLines 读整个日志文件并等文件锁、
+ * writeText 写盘，点一下导出界面就冻结。
+ */
+suspend fun prepareLogExport(context: Context): File? = withContext(Dispatchers.IO) {
     try {
         // 优先取**文件末尾**若干行——那才是包含最新崩溃/报错的部分。
         // 取不到（文件不存在）时退回内存缓冲。
@@ -169,14 +205,17 @@ fun exportLogs(context: Context) {
             .ifEmpty { AppLogger.getLogs() }
         if (lines.isEmpty()) {
             AppLogger.w("没有可导出的日志")
-            return
+            return@withContext null
         }
         // 写成临时文件再分享，避免把原始日志文件本身暴露出去
         val tmp = File(context.cacheDir, "linyu_log_${System.currentTimeMillis()}.txt")
         tmp.writeText(lines.joinToString("\n"))
-        shareFile(context, tmp)
+        tmp
+    } catch (e: CancellationException) {
+        throw e
     } catch (e: Exception) {
         AppLogger.e("导出日志失败", e)
+        null
     }
 }
 

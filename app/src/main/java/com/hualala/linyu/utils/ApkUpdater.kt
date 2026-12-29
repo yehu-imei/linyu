@@ -63,6 +63,10 @@ sealed interface ApkInstallResult {
  *    用户点了「取消下载」反而会看到「下载失败」，看起来像凭空冒出来的网络错误。
  *
  * 4. **下载完校验字节数**，不完整就报错重下，不给用户一个装不上的坏包。
+ *
+ * 5. **下载中就有大小上限**（[ApkDownloadLimit]）。只在下完才校验的话，
+ *    服务端/镜像若一直吐数据（或 Content-Length 撒谎），`.part` 会把
+ *    缓存分区写满才停。超限立刻中止并删掉 `.part`。
  */
 object ApkUpdater {
 
@@ -188,6 +192,10 @@ object ApkUpdater {
                 if (!resp.isSuccessful) error("HTTP ${resp.code}")
                 val body = resp.body ?: error("服务器响应为空")
                 declaredLength = body.contentLength()
+                val cap = ApkDownloadLimit.capBytes(expectedSize)
+                if (declaredLength > cap) {
+                    error("更新包大小异常（$declaredLength 字节），已阻止下载")
+                }
 
                 temp.outputStream().use { out ->
                     body.byteStream().use { input ->
@@ -197,6 +205,10 @@ object ApkUpdater {
                             coroutineContext.ensureActive()
                             val n = input.read(buf)
                             if (n < 0) break
+                            // 写盘前先查累计：超限抛错，外层 catch 会删掉 .part
+                            if (done + n > cap) {
+                                error("更新包大小异常（已下载 ${done + n} 字节），已阻止下载")
+                            }
                             out.write(buf, 0, n)
                             done += n
                             onProgress(done, declaredLength)
@@ -425,4 +437,27 @@ object ApkUpdater {
 
     /** 当前 App 版本，形如 "v2.2.0" */
     val currentVersion: String get() = "v${BuildConfig.VERSION_NAME}"
+}
+
+/**
+ * APK 下载的字节数上限。
+ *
+ * - 有 [expectedSize]（GitHub Release 附件大小）时，上限是它加上容差：
+ *   镜像（Gitee）上的同名附件偶尔与 GitHub 记录差一点点，直接按
+ *   expectedSize 卡死会把正常镜像下载误杀；容差取 5% 与 1MiB 的较大者。
+ *   真正的完整性仍由下完后的精确字节数 + SHA-256 校验把关。
+ * - 没有 expectedSize 时用硬上限兜底。当前安装包约 40MB，
+ *   256MiB 给未来体积增长留足余量，又不至于把磁盘写满。
+ */
+internal object ApkDownloadLimit {
+    const val HARD_MAX_BYTES: Long = 256L * 1024 * 1024
+    private const val MIN_TOLERANCE_BYTES: Long = 1024L * 1024
+
+    fun capBytes(expectedSize: Long): Long {
+        if (expectedSize <= 0) return HARD_MAX_BYTES
+        val tolerance = maxOf(MIN_TOLERANCE_BYTES, expectedSize / 20)
+        // expectedSize 本身异常大时也不能突破硬上限；加法防溢出
+        return minOf(HARD_MAX_BYTES, expectedSize + tolerance)
+            .coerceAtLeast(minOf(expectedSize, HARD_MAX_BYTES))
+    }
 }

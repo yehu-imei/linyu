@@ -374,7 +374,8 @@ fun MainScreen(
 
         // 金额是服务端给的**字符串**，解析不出来时**不能悄悄按 0 算**：
         // 这张弹窗存在的唯一目的就是「会动钱，再停一下」，数字失真就失去意义了
-        val amounts = bills.map { it.consumeMoney?.toDoubleOrNull() }
+        // NaN/Infinity/0/负数都不是可代扣金额，按无法确认处理（见 MoneyFormat）
+        val amounts = bills.map { MoneyFormat.deductibleAmount(it.consumeMoney) }
         val total = amounts.sumOf { it ?: 0.0 }
         val amountKnown = amounts.all { it != null }
 

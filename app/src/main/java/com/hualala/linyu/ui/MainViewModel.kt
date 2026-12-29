@@ -1763,6 +1763,8 @@ class MainViewModel : ViewModel() {
         campusBalance = null
         walletBalance = null
         phone = ""
+        // 学校名同理：Prefs 那份由 clear() 删，内存副本不清会串到下一个账号
+        schoolName = ""
         useCodeLoaded = false
         useCodeLoadSeq++
         changingUseCodeStatus = false
@@ -1919,6 +1921,7 @@ class MainViewModel : ViewModel() {
         stopTimer()
         resetBillHistory()
         resetSessionFreshness()
+        schoolName = ""
         PrefsHelper.clear(preserveActiveRecovery = true)
         appContext?.let(ShowerWatchService::stop)
         // 和 logout() 同理：账号已经失效，上一任的未支付账单和代扣锁都不能留
@@ -1976,6 +1979,7 @@ class MainViewModel : ViewModel() {
         kickedOut = false
         // 换账号了，手机号跟着换（新会话的认证参数已经写进 Prefs，这里同步到界面状态）
         phone = PrefsHelper.telephone
+        schoolName = PrefsHelper.schoolName
         useCodeData = null
         useCodeLoaded = false
         useCodeQuota = PrefsHelper.useCodeQuota()
@@ -2598,8 +2602,9 @@ class MainViewModel : ViewModel() {
                 if (NetworkModule.session() != session) return@launch
                 if (resp.success) {
                     val n = resp.data?.projectName
-                    if (!n.isNullOrBlank() && n != PrefsHelper.schoolName) {
-                        PrefsHelper.schoolName = n
+                    if (!n.isNullOrBlank()) {
+                        if (n != PrefsHelper.schoolName) PrefsHelper.schoolName = n
+                        // 登出时内存副本被清过，即使 Prefs 里已有同名也要同步回来
                         schoolName = n
                     }
                     if (ensureFreshnessOwner(session.owner)) schoolNameLoadedInSession = true
