@@ -133,6 +133,24 @@ class AppLoggerMaskingTest {
     }
 
     @Test
+    fun `unclosed quote masks to end of line instead of leaking`() {
+        // Truncated response bodies leave the closing quote off; the
+        // whole value must still be masked, not left in the export.
+        val truncated = masked("{\"password\":\"hunter2secret")
+        assertTrue(truncated.contains("password=***"))
+        assertFalse(truncated.contains("hunter2secret"))
+
+        val single = masked("token='abc123secret")
+        assertTrue(single.contains("token=***"))
+        assertFalse(single.contains("abc123secret"))
+
+        // Masking stops at the newline so following log lines survive.
+        val twoLines = masked("{\"password\":\"hunter2secret\nerrorCode=306 next line")
+        assertFalse(twoLines.contains("hunter2secret"))
+        assertTrue(twoLines.contains("errorCode=306"))
+    }
+
+    @Test
     fun `comma between json fields is a separator not part of the value`() {
         val line = masked("""{"userId":991234,"errorCode":306}""")
         assertFalse(line.contains("991234"))

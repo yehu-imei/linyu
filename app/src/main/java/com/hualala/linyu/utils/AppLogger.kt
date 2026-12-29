@@ -156,6 +156,8 @@ object AppLogger {
         // `"coordinates":"119.64,29.06"` 只吃掉经度，纬度 `29.06` 原样留在导出日志里；
         // 带空格的姓名同理只遮一半。所以分三种情况吃完整值：
         // 1. 带引号（JSON）：整段引号内容（含逗号/空格/转义）一次吃完；
+        //    闭合引号可有可无——响应体被截断时引号未闭合，以前整段匹配
+        //    失败、敏感值原样泄漏。现在未闭合就吃到行尾，宁可多遮；
         // 2. 无引号（form / 纯文本）：逗号或空格后的续段也算值的一部分
         //    （如 `coordinates=119.64,29.06&...`、`studentName=John Smith ...`），
         //    但续段若是下一个 `key=` / `key:` 赋值就停下，避免把 `project=` /
@@ -166,7 +168,7 @@ object AppLogger {
                 "(?i)(password|oldPassword|loginCode|secret|telPhone|telephone|newTelephone|smsCode|useCode" +
                     "|userId|accountId|signature|token|authorization|studentName|realName|studentNumber" +
                     "|idCardNumber|cardNumber|coordinates|(?<![A-Za-z])name|(?<![A-Za-z])code)" +
-                    "[\"']?\\s*[:=]\\s*(?:\"(?:\\\\.|[^\"\\\\])*\"|'(?:\\\\.|[^'\\\\])*'|" +
+                    "[\"']?\\s*[:=]\\s*(?:\"(?:\\\\[^\n]|[^\"\\\\\n])*\"?|'(?:\\\\[^\n]|[^'\\\\\n])*'?|" +
                     "[^\"'&\\s,}]+(?:(?:,[ \\t]*|[ \\t]+)" +
                     "(?![\\[(]?[A-Za-z_][A-Za-z0-9_]*[ \\t]*[:=])[^\"'&\\s,}]+)*)"
             )
