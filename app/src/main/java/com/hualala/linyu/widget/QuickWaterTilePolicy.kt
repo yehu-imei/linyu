@@ -56,7 +56,9 @@ internal object QuickWaterTilePolicy {
         val kind: Kind,
         val snCode: String? = null,
         val owner: String? = null,
-        val orderNo: String? = null
+        val orderNo: String? = null,
+        /** 关阀再钉住开阀时刻：同设备同 orderNo 的新一单不能被旧点击关掉。 */
+        val startedAtMs: Long? = null
     ) {
         enum class Kind { START, STOP, RECONCILE, OPEN_APP, NO_OP }
     }
@@ -67,7 +69,7 @@ internal object QuickWaterTilePolicy {
         )
         is Action.Stop -> RenderedSnapshot(
             RenderedSnapshot.Kind.STOP, action.target.snCode, action.target.owner,
-            action.target.orderNo
+            action.target.orderNo, action.target.startedAtMs
         )
         is Action.Reconcile -> RenderedSnapshot(
             RenderedSnapshot.Kind.RECONCILE, action.target.snCode, action.target.owner

@@ -138,6 +138,11 @@ open class LinYuWidgetProvider : AppWidgetProvider() {
                     return@launch
                 }
                 busyToken = WidgetBridge.beginControlAction(context, action)
+                if (busyToken == 0L) {
+                    // 已有操作进行中：互斥拒绝，只重绘让卡片保持进行中状态
+                    WidgetBridge.renderId(context, id)
+                    return@launch
+                }
                 handleAction(context, id, action, pickMac, pickOwner, startTarget, stopTarget, busyToken)
             } catch (e: Exception) {
                 // 小组件里没有地方弹错误，只能落日志；界面靠重新渲染回落到真实状态
@@ -333,7 +338,11 @@ internal object WidgetBridge {
         }, delayMs)
     }
 
-    /** 开始一次控制操作：领 token 并挂看护。调用方负责在 finally 里收尾同一枚 token。 */
+    /**
+     * 开始一次控制操作：互斥领 token 并挂看护，返回 0 表示已有操作
+     * 进行中、本次被拒绝（调用方什么都不要执行）。调用方负责在
+     * finally 里收尾同一枚 token。
+     */
     fun beginControlAction(context: Context, action: String): Long {
         val reason = when (action) {
             LinYuWidgetProvider.ACTION_STOP -> WidgetRenderer.DisabledReason.STOPPING
@@ -341,9 +350,21 @@ internal object WidgetBridge {
             LinYuWidgetProvider.ACTION_PICK_DEVICE -> WidgetRenderer.DisabledReason.SWITCHING
             else -> WidgetRenderer.DisabledReason.STARTING
         }
-        val token = busyGate.begin(reason)
+        val token = busyGate.tryBegin(reason) ?: return 0L
         scheduleWatchdog(context, token, watchdogMs(reason))
         return token
+    }
+
+    /**
+     * 委托前台服务执行：先把 busy 所有权转给 SERVICE 再起服务，
+     * 起不来转回 CALLER 并当场换成失败提示。顺序见 WidgetBusyGate.delegate。
+     */
+    fun delegateToService(context: Context, token: Long, launch: () -> Boolean): Boolean {
+        val started = busyGate.delegate(token, WidgetBusyGate.Owner.SERVICE, launch)
+        if (!started) {
+            markNotice(context, token, WidgetRenderer.DisabledReason.OPERATION_FAILED)
+        }
+        return started
     }
 
     /**
@@ -365,15 +386,18 @@ internal object WidgetBridge {
     }
 
     /**
-     * 记录一次已发出 downRate 的开阀尝试：内存 + 同步落盘。
+     * 记录一次开阀尝试：内存 + 同步落盘，返回是否落盘成功。
      * 在 downRate 发出**之前**调用（write-ahead），进程在请求飞行途中被杀，
      * 重启后仍能读到这条记录并走对账，而不是回到空闲诱导重复下单。
+     * write-ahead 的意义全在落盘：存不下就必须让调用方在 dispatch
+     * 之前失败，绝不能硬发 downRate 后进程被杀、无记录可对账。
      */
-    fun recordOpenAttempt(target: WidgetStartTarget, attemptedAt: Long) {
+    fun recordOpenAttempt(target: WidgetStartTarget, attemptedAt: Long): Boolean {
         synchronized(recoveries) { recoveries[target] = WidgetOpenRecovery(target, attemptedAt) }
-        if (PrefsHelper.isInitialized) {
-            PrefsHelper.saveWidgetOpenRecovery(target.snCode, target.owner, attemptedAt)
-        }
+        if (!PrefsHelper.isInitialized) return false
+        val saved = PrefsHelper.saveWidgetOpenRecovery(target.snCode, target.owner, attemptedAt)
+        if (!saved) AppLogger.w("开阀尝试记录落盘失败 sn=${target.snCode}")
+        return saved
     }
 
     /** 开阀结果未知：尝试记录保留（已在发出前落盘），busy 由收尾流程清，之后显示「点此刷新」。 */
@@ -398,17 +422,24 @@ internal object WidgetBridge {
                 true
             } else false
         }
-        if (removed && PrefsHelper.isInitialized) {
+        // 落盘那份只清 attemptedAt 一致的：期间若有更新的尝试记录，
+        // 那是另一笔未对账的开阀，不能被这次收尾顺手抹掉。
+        if (removed && PrefsHelper.isInitialized &&
+            PrefsHelper.widgetOpenRecoveryAt(recovery.target.snCode, recovery.target.owner) ==
+            recovery.attemptedAt
+        ) {
             PrefsHelper.clearWidgetOpenRecovery(recovery.target.snCode, recovery.target.owner)
         }
     }
 
-    /** 明确结果（Opened / Resumed / Failed / InUseByOthers）回来后清掉尝试记录。 */
-    fun clearRecoveryFor(target: WidgetStartTarget) {
-        synchronized(recoveries) { recoveries.remove(target) }
-        if (PrefsHelper.isInitialized) {
-            PrefsHelper.clearWidgetOpenRecovery(target.snCode, target.owner)
-        }
+    /**
+     * 明确结果回来后清掉**本调用**的尝试记录：只有 attemptedAt 与
+     * 当前记录一致才清。本调用没 dispatch 过 downRate、或记录已被
+     * 更新的尝试顶掉时，什么都不清。
+     */
+    fun clearRecoveryForAttempt(target: WidgetStartTarget, attemptedAt: Long) {
+        val recovery = recoveryFor(target) ?: return
+        if (recovery.attemptedAt == attemptedAt) clearRecovery(recovery)
     }
 
     /** 只清这枚 token 的 busy；已被新操作顶掉时不动当前状态。 */
@@ -496,6 +527,7 @@ internal object WidgetBridge {
             try {
                 ensureInit(app)
                 token = beginControlAction(app, action)
+                if (token == 0L) return@launch
                 executeControlAction(app, action, startTarget, stopTarget, token)
             } catch (e: CancellationException) {
                 throw e
@@ -571,10 +603,8 @@ internal object WidgetBridge {
                 // （它走的是与 App 内完全相同的 BleShowerController 流程）
                 if (PrefsHelper.isBleDevice(snCode)) {
                     AppLogger.i("Widget/Tile 检测到蓝牙表，转交 WidgetBleService 开阀 $snCode")
-                    if (WidgetBleService.open(context, target, mac, token)) {
-                        transferBusy(token, WidgetBusyGate.Owner.SERVICE)
-                    } else {
-                        markNotice(context, token, WidgetRenderer.DisabledReason.OPERATION_FAILED)
+                    delegateToService(context, token) {
+                        WidgetBleService.open(context, target, mac, token)
                     }
                     return
                 }
@@ -582,13 +612,10 @@ internal object WidgetBridge {
                 // 不能拿 goAsync 的约 10 秒去赌最长 30 秒的单次请求。
                 if (!inForegroundService) {
                     val attemptedAt = System.currentTimeMillis()
-                    val started = ShowerWatchService.startWidgetControl(
-                        context, action, target, token, attemptedAt, attemptedAt + OPEN_DEADLINE_MS
-                    )
-                    if (started) {
-                        transferBusy(token, WidgetBusyGate.Owner.SERVICE)
-                    } else {
-                        markNotice(context, token, WidgetRenderer.DisabledReason.OPERATION_FAILED)
+                    delegateToService(context, token) {
+                        ShowerWatchService.startWidgetControl(
+                            context, action, target, token, attemptedAt, attemptedAt + OPEN_DEADLINE_MS
+                        )
                     }
                     return
                 }
@@ -628,8 +655,11 @@ internal object WidgetBridge {
                         canStartNewOrder = { target.canStart() && recoveryFor(target) == null },
                         deadlineMs = deadline,
                         onDownRateDispatch = {
-                            downRateDispatched = true
-                            recordOpenAttempt(target, attemptedAt)
+                            // 落盘失败返回 false，ShowerController 在
+                            // dispatch 前就失败，不硬发 downRate。
+                            val saved = recordOpenAttempt(target, attemptedAt)
+                            if (saved) downRateDispatched = true
+                            saved
                         }
                     )
                 } catch (e: CancellationException) {
@@ -651,8 +681,11 @@ internal object WidgetBridge {
                     )
                     return
                 }
-                // 明确结果回来后尝试记录作废（Unknown 除外，它正是要靠记录对账）。
-                if (outcome !is OpenOutcome.Unknown) clearRecoveryFor(target)
+                // 明确结果回来后本调用的尝试记录作废（Unknown 除外，
+                // 它正是要靠记录对账）。没 dispatch 过就不清别人的记录。
+                if (outcome !is OpenOutcome.Unknown && downRateDispatched) {
+                    clearRecoveryForAttempt(target, attemptedAt)
+                }
                 if (NetworkModule.session().loginCode != session.loginCode) return
                 when (outcome) {
                     // Opened / Resumed：状态已落盘，重新渲染就会变成「使用中」
@@ -714,15 +747,12 @@ internal object WidgetBridge {
                 val target = stopTarget?.takeIf { it.currentOrder() != null } ?: return
                 val snCode = target.snCode
                 AppLogger.i("Widget/Tile 请求停止 $snCode")
-                val started = if (PrefsHelper.isBleDevice(snCode)) {
-                    WidgetBleService.close(context, target, token)
-                } else {
-                    ShowerWatchService.finishShower(context, snCode, target, token)
-                }
-                if (started) {
-                    transferBusy(token, WidgetBusyGate.Owner.SERVICE)
-                } else {
-                    markNotice(context, token, WidgetRenderer.DisabledReason.OPERATION_FAILED)
+                delegateToService(context, token) {
+                    if (PrefsHelper.isBleDevice(snCode)) {
+                        WidgetBleService.close(context, target, token)
+                    } else {
+                        ShowerWatchService.finishShower(context, snCode, target, token)
+                    }
                 }
             }
 
@@ -733,13 +763,10 @@ internal object WidgetBridge {
                 val recovery = recoveryFor(target) ?: return
                 if (!inForegroundService) {
                     val attemptedAt = System.currentTimeMillis()
-                    val started = ShowerWatchService.startWidgetControl(
-                        context, action, target, token, attemptedAt, attemptedAt + OPEN_DEADLINE_MS
-                    )
-                    if (started) {
-                        transferBusy(token, WidgetBusyGate.Owner.SERVICE)
-                    } else {
-                        markNotice(context, token, WidgetRenderer.DisabledReason.OPERATION_FAILED)
+                    delegateToService(context, token) {
+                        ShowerWatchService.startWidgetControl(
+                            context, action, target, token, attemptedAt, attemptedAt + OPEN_DEADLINE_MS
+                        )
                     }
                     return
                 }

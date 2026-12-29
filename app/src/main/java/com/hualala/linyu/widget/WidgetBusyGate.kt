@@ -36,6 +36,38 @@ internal class WidgetBusyGate {
         return token
     }
 
+    /**
+     * 互斥地开始一次操作：已有非提示（进行中）的 busy 时拒绝，返回 null，
+     * 不顶掉正在跑的操作的 token。短暂提示可以被新操作顶掉。
+     * 开 / 关 / 刷新 / 选用都走这里：刷新虽是只读，顶掉 token 会让
+     * 正在跑的开阀收尾失效、卡片状态对不上，同样拒绝。
+     */
+    @Synchronized
+    fun tryBegin(reason: WidgetRenderer.DisabledReason): Long? {
+        val current = entry
+        if (current != null && !current.notice) return null
+        return begin(reason)
+    }
+
+    /**
+     * 把收尾责任委托给 [owner] 并启动受托方，顺序不能反：
+     * 先 transfer 再 launch——服务可能在 launch 返回前就跑完并收尾，
+     * 那时所有权必须已经是它的，否则它的收尾是空操作、随后 transfer
+     * 又把 busy 交给一个已经结束的服务，卡片转圈到看护超时。
+     * launch 返回 false 或抛异常时把所有权转回 CALLER，
+     * 调用方随即 markNotice 由自己收尾。
+     */
+    fun delegate(token: Long, owner: Owner, launch: () -> Boolean): Boolean {
+        if (!transfer(token, owner)) return false
+        val started = try {
+            launch()
+        } catch (_: Exception) {
+            false
+        }
+        if (!started) transfer(token, Owner.CALLER)
+        return started
+    }
+
     @Synchronized
     fun current(): Entry? = entry
 

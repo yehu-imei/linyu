@@ -308,6 +308,36 @@ class QuickWaterTilePolicyTest {
             QuickWaterTilePolicy.resolveClick(busy.snapshot, liveStart)
         )
 
+        // 同设备同 orderNo 但开阀时刻不同（新一单）：旧 Stop 点击不能关新单
+        val renderedStop = QuickWaterTilePolicy.resolve(
+            isLoggedIn = true,
+            sessionOwner = owner,
+            activeOrders = listOf(sampleOrder()),
+            lastDeviceSnCode = "SN321",
+            lastDeviceName = "321房",
+            roomAllowed = true,
+            occupied = false,
+            busyReason = null,
+            hasRecovery = false,
+            startedAtFor = { 100L }
+        )
+        val restarted = QuickWaterTilePolicy.resolve(
+            isLoggedIn = true,
+            sessionOwner = owner,
+            activeOrders = listOf(sampleOrder()),
+            lastDeviceSnCode = "SN321",
+            lastDeviceName = "321房",
+            roomAllowed = true,
+            occupied = false,
+            busyReason = null,
+            hasRecovery = false,
+            startedAtFor = { 200L }
+        )
+        assertEquals(
+            QuickWaterTilePolicy.Action.NoOp,
+            QuickWaterTilePolicy.resolveClick(renderedStop.snapshot, restarted)
+        )
+
         // 没有渲染快照（进程刚起来还没同步）：先同步，不执行
         assertEquals(
             QuickWaterTilePolicy.Action.NoOp,

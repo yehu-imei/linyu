@@ -211,7 +211,8 @@ object ShowerController {
      * @param onDownRateDispatch `downRate` 发出**之前**同步调用。调用方借此区分
      *                 「未发」（异常可当普通失败重试）与「已发」（异常 / 超时必须按
      *                 结果未知处理，先对账再决定，绝不能直接重试重复下单），
-     *                 并把尝试记录提前落盘，进程被杀也不丢。
+     *                 并把尝试记录提前落盘，进程被杀也不丢。返回 false
+     *                 （落盘失败）时在发出之前直接失败，绝不硬发。
      */
     suspend fun openValve(
         snCode: String,
@@ -222,7 +223,7 @@ object ShowerController {
         expectedOwner: String? = null,
         canStartNewOrder: () -> Boolean = { true },
         deadlineMs: Long? = null,
-        onDownRateDispatch: () -> Unit = {}
+        onDownRateDispatch: () -> Boolean = { true }
     ): OpenOutcome {
         require(snCode.isNotBlank()) { "snCode 不能为空" }
         val session = NetworkModule.session()
@@ -311,9 +312,13 @@ object ShowerController {
         if (deadlineMs != null && System.currentTimeMillis() >= deadlineMs) {
             return OpenOutcome.Failed("网络较慢，未能及时开阀，请重试")
         }
+        // write-ahead 落盘失败就别发：发了却没记录，进程被杀后
+        // 无从对账，用户重试就是重复下单。还没发 = 明确失败可重试。
+        if (!onDownRateDispatch()) {
+            return OpenOutcome.Failed("无法保存开阀状态，请重试")
+        }
         // 从这一刻起按「已发」算：请求可能已经到达服务端，
         // 后面任何异常 / 超时都不能再当普通失败让用户直接重试。
-        onDownRateDispatch()
         val resp = NetworkModule.apiService.downRateSafe(
             snCode = snCode, auth = auth
         )
