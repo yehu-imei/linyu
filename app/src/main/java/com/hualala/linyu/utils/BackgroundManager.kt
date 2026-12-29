@@ -224,9 +224,16 @@ object BackgroundManager {
         val degrees = exifRotationDegrees(bytes)
         if (degrees == 0) return decoded
         val matrix = Matrix().apply { postRotate(degrees.toFloat()) }
-        val rotated = Bitmap.createBitmap(decoded, 0, 0, decoded.width, decoded.height, matrix, true)
-        if (rotated !== decoded) decoded.recycle()
-        return rotated
+        return try {
+            val rotated = Bitmap.createBitmap(decoded, 0, 0, decoded.width, decoded.height, matrix, true)
+            if (rotated !== decoded) decoded.recycle()
+            rotated
+        } catch (e: OutOfMemoryError) {
+            // 旋转要再分配一张同尺寸位图，低内存时可能 OOM。
+            // 降级存未旋转图：方向不对也比崩掉/存图失败强。
+            AppLogger.w("背景图旋转内存不足，降级保存未旋转图")
+            decoded
+        }
     }
 
     private fun exifRotationDegrees(bytes: ByteArray): Int {
