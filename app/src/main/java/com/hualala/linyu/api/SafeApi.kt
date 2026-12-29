@@ -37,20 +37,36 @@ private suspend fun Call<ResponseBody>.awaitString(): String {
         cont.invokeOnCancellation { this.cancel() }
         this.enqueue(object : Callback<ResponseBody> {
             override fun onResponse(call: Call<ResponseBody>, response: Response<ResponseBody>) {
-                if (response.isSuccessful) {
-                    val body = response.body()
-                    if (body != null) {
-                        cont.resume(body.string())
+                // Reading the body can throw (connection drop, read/call timeout,
+                // or the call being cancelled while the body is streaming in).
+                // That happens on OkHttp's dispatcher thread, so an uncaught
+                // throw here crashes the app instead of failing the request;
+                // route it back into the coroutine like onFailure does.
+                try {
+                    if (response.isSuccessful) {
+                        val body = response.body()
+                        if (body != null) {
+                            val text = body.use { it.string() }
+                            if (cont.isActive) cont.resume(text)
+                        } else if (cont.isActive) {
+                            cont.resumeWithException(Exception("Empty response body"))
+                        }
                     } else {
-                        cont.resumeWithException(Exception("Empty response body"))
+                        // Close the error body so the connection returns to the pool;
+                        // polling callers would otherwise leak one per HTTP error.
+                        response.errorBody()?.close()
+                        response.body()?.close()
+                        if (cont.isActive) {
+                            cont.resumeWithException(Exception("HTTP ${response.code()}: ${response.message()}"))
+                        }
                     }
-                } else {
-                    cont.resumeWithException(Exception("HTTP ${response.code()}: ${response.message()}"))
+                } catch (t: Throwable) {
+                    if (cont.isActive) cont.resumeWithException(t)
                 }
             }
 
             override fun onFailure(call: Call<ResponseBody>, t: Throwable) {
-                cont.resumeWithException(t)
+                if (cont.isActive) cont.resumeWithException(t)
             }
         })
     }
