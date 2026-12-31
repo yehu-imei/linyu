@@ -307,20 +307,34 @@ internal fun PluginManagementScreen(
                         }
                     } else if (selecting) {
                         IconButton(onClick = ::updateSelected, enabled = selected.isNotEmpty() && !busy) {
-                            Icon(painterResource(R.drawable.ic_plugin_update), "更新选中的插件")
+                            Icon(
+                                painterResource(R.drawable.ic_plugin_update),
+                                "更新选中的插件",
+                                tint = if (selected.isNotEmpty() && !busy) AppColors.TextPrimary
+                                else AppColors.TextPrimary.copy(alpha = 0.38f)
+                            )
                         }
                         IconButton(
                             onClick = { pendingDelete = selected.map { it.id } },
                             enabled = selected.isNotEmpty() && !busy
                         ) {
-                            Icon(Icons.Default.Delete, "删除选中的插件")
+                            Icon(
+                                Icons.Default.Delete,
+                                "删除选中的插件",
+                                tint = if (selected.isNotEmpty() && !busy) AppColors.TextPrimary
+                                else AppColors.TextPrimary.copy(alpha = 0.38f)
+                            )
                         }
                     } else {
                         IconButton(
                             onClick = { checkCatalog(reportUpdates = true) },
                             enabled = !busy
                         ) {
-                            Icon(painterResource(R.drawable.ic_plugin_update), "检查插件更新")
+                            Icon(
+                                painterResource(R.drawable.ic_plugin_update),
+                                "检查插件更新",
+                                tint = AppColors.TextPrimary
+                            )
                         }
                         Box {
                             IconButton(onClick = { addMenuOpen = true }, enabled = !installing) {
@@ -624,7 +638,14 @@ private fun InstalledPluginList(
                             ) {
                                 DropdownMenuItem(
                                     text = { Text("更新") },
-                                    leadingIcon = { Icon(painterResource(R.drawable.ic_plugin_update), null) },
+                                    leadingIcon = {
+                                        Icon(
+                                            painterResource(R.drawable.ic_plugin_update),
+                                            null,
+                                            tint = if (update != null && !busy) AppColors.TextPrimary
+                                            else AppColors.TextSecondary.copy(alpha = 0.45f)
+                                        )
+                                    },
                                     enabled = update != null && !busy,
                                     onClick = {
                                         menuOpen = false

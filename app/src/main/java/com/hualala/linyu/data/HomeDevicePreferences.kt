@@ -13,7 +13,8 @@ enum class HomeDeviceSection(val title: String) {
 /** 收藏保存已识别的设备信息，换名字或改变扫描排序不影响同一设备的识别。 */
 data class FavoriteDevice(val projectId: String?, val device: DeviceInfo) {
     private val addressKey: String
-        get() = MacFormat.normalize(device.macAddress) ?: device.macAddress.trim().uppercase()
+        get() = MacFormat.normalize(device.macAddress.orEmpty())
+            ?: device.macAddress.orEmpty().trim().uppercase()
 
     val key: String get() = if (projectId == null) "pending:${device.snCode}:$addressKey" else "$projectId:${device.snCode}"
 

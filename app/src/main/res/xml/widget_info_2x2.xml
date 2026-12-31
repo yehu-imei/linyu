@@ -5,11 +5,8 @@
 
   · updatePeriodMillis 设 0 —— 系统最小也才 30 分钟，对"启停状态"没意义，
     刷新完全交给「用户点按」和「App 内状态变化时主动 push」两条路径
-  · previewLayout（API 31+）让系统直接渲染真实布局当预览图；
-    更低版本回落到 previewImage
-  · previewImage 指向自己画的预览图：previewLayout 只在部分桌面生效，
-  红米等 ROM 的组件选择器会忽略它，回落到 previewImage —— 之前那里指向应用图标，
-  所以选择器里一直显示的是淋浴图标而不是小组件的样子。
+  · 这里**故意不写 previewLayout**：写了的话 API 31+ 的桌面会用空状态真实布局当预览，
+    previewImage 就被架空了。统一使用与 iOS 风格一致的深色毛玻璃预览图。
 -->
 <appwidget-provider xmlns:android="http://schemas.android.com/apk/res/android"
     android:minWidth="110dp"
@@ -19,7 +16,6 @@
     android:resizeMode="horizontal|vertical"
     android:updatePeriodMillis="0"
     android:initialLayout="@layout/widget_linyu_2x2"
-    android:previewLayout="@layout/widget_linyu_2x2"
     android:previewImage="@drawable/widget_preview_2x2"
     android:description="@string/widget_2x2_description"
     android:widgetCategory="home_screen" />

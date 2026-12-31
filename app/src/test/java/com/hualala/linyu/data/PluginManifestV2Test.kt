@@ -7,6 +7,7 @@ import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.security.MessageDigest
@@ -126,6 +127,40 @@ class PluginManifestV2Test {
         )
         assertEquals("一个插件不支持，其它插件仍要出现", 1, list.size)
         assertEquals("consumption-trend", list.first().manifest.id)
+    }
+
+    @Test
+    fun `versionEpoch above client support is skipped and does not break the catalog`() {
+        val ok = PluginRepository.parseCatalog(catalogOf(v1Manifest(extra = json("versionEpoch" to 1))))
+        assertEquals("versionEpoch=1 应当可用", 1, ok.size)
+        assertEquals(1, ok.first().manifest.versionEpoch)
+
+        // 未来条目（epoch=2）只跳过它自己，其余插件仍要出现，不能整个目录失败
+        val list = PluginRepository.parseCatalog(
+            catalogOf(
+                v1Manifest(extra = json("versionEpoch" to 2)),
+                v1Manifest(id = "consumption-trend", capability = "bill.consumption-trend")
+            )
+        )
+        assertEquals(1, list.size)
+        assertEquals("consumption-trend", list.first().manifest.id)
+
+        // 无效 epoch 同样只跳过该条目（与无效 apiVersion 的处理一致）
+        val invalid = PluginRepository.parseCatalog(
+            catalogOf(
+                v1Manifest(extra = json("versionEpoch" to 0)),
+                v1Manifest(id = "consumption-trend", capability = "bill.consumption-trend")
+            )
+        )
+        assertEquals(1, invalid.size)
+        assertEquals("consumption-trend", invalid.first().manifest.id)
+
+        // 但直接导入 epoch=2 的包仍必须被拒绝，已保存的也不应被当作可用插件
+        val future = v1Manifest(extra = json("versionEpoch" to 2))
+        assertThrows(IllegalArgumentException::class.java) {
+            PluginRepository.parsePackage(future.toString().toByteArray())
+        }
+        assertNull(PluginRepository.readInstalled(future.toString()))
     }
 
     @Test

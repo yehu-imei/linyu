@@ -151,36 +151,78 @@ object AppLogger {
         // `useCode`（使用码）单独列出：它是能在物理键盘上开阀的凭证，属于该保护的。
         // `userId` / `accountId` / `studentName` / `name` / `studentNumber` / `idCardNumber` / `coordinates`
         // 等个人身份与位置字段一律打码；`name` 与 `code` 前加 `(?<![A-Za-z])`，避免误伤 `deviceName` / `snCode` / `errorCode`。
+        //
+        // ⚠️ 值部分不能只匹配到第一个逗号/空格为止。旧写法 `[^\"'&\\s,}]+` 遇到
+        // `"coordinates":"119.64,29.06"` 只吃掉经度，纬度 `29.06` 原样留在导出日志里；
+        // 带空格的姓名同理只遮一半。所以分三种情况吃完整值：
+        // 1. 带引号（JSON）：整段引号内容（含逗号/空格/转义）一次吃完；
+        //    闭合引号可有可无——响应体被截断时引号未闭合，以前整段匹配
+        //    失败、敏感值原样泄漏。现在未闭合就吃到行尾，宁可多遮；
+        // 2. 无引号（form / 纯文本）：逗号或空格后的续段也算值的一部分
+        //    （如 `coordinates=119.64,29.06&...`、`studentName=John Smith ...`），
+        //    但续段若是下一个 `key=` / `key:` 赋值就停下，避免把 `project=` /
+        //    `errorCode=` 这类排查线索一起吞掉；续段只认空格/制表符、不跨行，
+        //    免得把后面几行的堆栈也遮掉。
         r = r.replace(
             Regex(
                 "(?i)(password|oldPassword|loginCode|secret|telPhone|telephone|newTelephone|smsCode|useCode" +
                     "|userId|accountId|signature|token|authorization|studentName|realName|studentNumber" +
                     "|idCardNumber|cardNumber|coordinates|(?<![A-Za-z])name|(?<![A-Za-z])code)" +
-                    "[\"']?\\s*[:=]\\s*[\"']?([^\"'&\\s,}]+)"
+                    "[\"']?\\s*[:=]\\s*(?:\"(?:\\\\[^\n]|[^\"\\\\\n])*\"?|'(?:\\\\[^\n]|[^'\\\\\n])*'?|" +
+                    "[^\"'&\\s,}]+(?:(?:,[ \\t]*|[ \\t]+)" +
+                    "(?![\\[(]?[A-Za-z_][A-Za-z0-9_]*[ \\t]*[:=])[^\"'&\\s,}]+)*)"
             )
         ) { m -> "${m.groupValues[1]}=***" }
         return r
     }
 
-    /** 取内存中的日志（供界面显示） */
+    /** 取内存中的日志（原始环形缓冲，无文件时作为 [recentLogs] 的回退来源） */
     fun getLogs(): List<String> = synchronized(memoryLogs) { memoryLogs.toList() }
+
+    /**
+     * 读取「界面展示」与「导出分享」共用的最近 [maxLines] 行日志。
+     *
+     * 优先走持久化文件尾部（与旧导出逻辑一致，包含历史会话与崩溃堆栈、已去噪并二次脱敏）；
+     * 文件不可用时回退到内存缓冲并执行完全相同的归一化管道，确保弹窗所见即导出所得。
+     */
+    fun recentLogs(maxLines: Int): List<String> {
+        if (maxLines <= 0) return emptyList()
+        val fromFile = tailLines(maxLines)
+        if (fromFile.isNotEmpty()) return fromFile
+        return getLogs()
+            .flatMap { it.split('\n') }
+            .map { it.removeSuffix("\r") }
+            .filterNot { legacyNoiseLine.containsMatchIn(it) }
+            .map(::mask)
+            .takeLast(maxLines)
+    }
 
     /** 导出用的日志文件 */
     fun logFile(): File? = logFile
 
     /**
      * 文件日志的总行数。
-     *
-     * 界面显示的是**内存缓冲**（上限 [MAX_MEMORY_LOGS] 条、只含本次运行），
-     * 而文件是**累积**的（上限 [MAX_FILE_SIZE]）。两者数量差很多是正常的，
-     * 但界面上没有任何说明，很容易让人以为「导出带上了别人的日志」。
-     * 所以这个数字要显示在界面上，把差异摆明。
      */
     fun fileLineCount(): Int {
         flush()
         val f = logFile ?: return 0
         return synchronized(fileLock) {
-            runCatching { f.readLines().size }.getOrDefault(0)
+            // 流式数换行，不把整个文件读成 List<String>（文件上限 2MB，
+            // 在主线程上 readLines 足以卡一帧以上）
+            runCatching {
+                var count = 0
+                var lastByte = -1
+                f.inputStream().use { input ->
+                    val buf = ByteArray(64 * 1024)
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n < 0) break
+                        for (i in 0 until n) if (buf[i] == '\n'.code.toByte()) count++
+                        if (n > 0) lastByte = buf[n - 1].toInt()
+                    }
+                }
+                if (lastByte != -1 && lastByte != '\n'.code) count + 1 else count
+            }.getOrDefault(0)
         }
     }
 
@@ -200,14 +242,62 @@ object AppLogger {
         flush()
         val f = logFile ?: return emptyList()
         return synchronized(fileLock) {
-            runCatching {
-                // 导出时顺手清洗旧日志文件里历史遗留的原始 req/resp 续行、R8 混淆取消堆栈并二次脱敏（对齐 iOS LogRedactor.exportLines）
-                val cleaned = f.readLines()
-                    .filterNot { legacyNoiseLine.containsMatchIn(it) }
-                    .map(::mask)
-                if (cleaned.size <= maxLines) cleaned else cleaned.takeLast(maxLines)
-            }.getOrDefault(emptyList())
+            runCatching { readTailLines(f, maxLines) }.getOrDefault(emptyList())
         }
+    }
+
+    /**
+     * 只读文件**尾部**若干字节取最后 [maxLines] 行，不再 `readLines()` 整份读。
+     *
+     * 以前名叫 tailLines、实际把上限 2MB 的整个文件读进内存再过滤，
+     * 还全程占着 [fileLock]——导出在主线程上点一下就冻结，还挡住后台写日志。
+     * 现在从尾部按块往前扩：先读一小块，清洗（去历史噪声行 + 二次脱敏，
+     * 对齐 iOS LogRedactor.exportLines）后够 [maxLines] 行就停；
+     * 不够（尾部全是噪声行）才翻倍往前读，最坏才读到文件头。
+     * 调用方仍应放到 IO 线程，见 LogViewerDialog 的导出。
+     */
+    internal fun readTailLines(f: File, maxLines: Int): List<String> {
+        if (maxLines <= 0 || !f.exists()) return emptyList()
+        val fileLength = f.length()
+        if (fileLength <= 0L) return emptyList()
+        var chunkBytes = maxOf(64L * 1024, maxLines * 512L)
+        while (true) {
+            val start = maxOf(0L, fileLength - chunkBytes)
+            val bytes = ByteArray((fileLength - start).toInt())
+            RandomAccessFile(f, "r").use { raf ->
+                raf.seek(start)
+                raf.readFully(bytes)
+            }
+            // start 不在文件头时，第一行多半是被截断的半行，丢到第一个换行之后
+            // （按字节找换行不会切坏 UTF-8 多字节字符，理由同 truncateKeepTail）
+            var offset = 0
+            if (start > 0) {
+                val firstNewline = bytes.indexOf('\n'.code.toByte())
+                if (firstNewline < 0) {
+                    // 整块没有换行（一行超长）：往前扩到能找到行边界为止
+                    if (start == 0L) break
+                    chunkBytes *= 2
+                    continue
+                }
+                offset = firstNewline + 1
+            }
+            val text = String(bytes, offset, bytes.size - offset, Charsets.UTF_8)
+            if (text.isEmpty() && start > 0) {
+                // 块里只有一个换行（上一行超长）：往前扩，别把空串当一行
+                chunkBytes *= 2
+                continue
+            }
+            val cleaned = text.split('\n')
+                .let { lines -> if (text.endsWith('\n')) lines.dropLast(1) else lines }
+                .map { it.removeSuffix("\r") }
+                .filterNot { legacyNoiseLine.containsMatchIn(it) }
+                .map(::mask)
+            if (cleaned.size >= maxLines || start == 0L) {
+                return if (cleaned.size <= maxLines) cleaned else cleaned.takeLast(maxLines)
+            }
+            chunkBytes *= 2
+        }
+        return emptyList()
     }
 
     /** 清空内存与文件日志 */

@@ -2,6 +2,8 @@ package com.hualala.linyu.api
 
 import com.google.gson.Gson
 import com.google.gson.JsonElement
+import com.google.gson.JsonObject
+import com.google.gson.JsonParseException
 import com.google.gson.JsonParser
 import com.hualala.linyu.model.AccountInfo
 import com.hualala.linyu.model.BaseResponse
@@ -20,6 +22,7 @@ import com.hualala.linyu.model.ProjectInfo
 import com.hualala.linyu.model.UnpaidBill
 import com.hualala.linyu.model.UseCodeData
 import com.hualala.linyu.model.WalletData
+import java.io.IOException
 import kotlinx.coroutines.suspendCancellableCoroutine
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.RequestBody.Companion.toRequestBody
@@ -37,57 +40,184 @@ private suspend fun Call<ResponseBody>.awaitString(): String {
         cont.invokeOnCancellation { this.cancel() }
         this.enqueue(object : Callback<ResponseBody> {
             override fun onResponse(call: Call<ResponseBody>, response: Response<ResponseBody>) {
-                if (response.isSuccessful) {
-                    val body = response.body()
-                    if (body != null) {
-                        cont.resume(body.string())
+                // Reading the body can throw (connection drop, read/call timeout,
+                // or the call being cancelled while the body is streaming in).
+                // That happens on OkHttp's dispatcher thread, so an uncaught
+                // throw here crashes the app instead of failing the request;
+                // route it back into the coroutine like onFailure does.
+                try {
+                    if (response.isSuccessful) {
+                        val body = response.body()
+                        if (body != null) {
+                            val text = body.use { it.string() }
+                            if (cont.isActive) cont.resume(text)
+                        } else if (cont.isActive) {
+                            cont.resumeWithException(Exception("Empty response body"))
+                        }
                     } else {
-                        cont.resumeWithException(Exception("Empty response body"))
+                        // Close the error body so the connection returns to the pool;
+                        // polling callers would otherwise leak one per HTTP error.
+                        response.errorBody()?.close()
+                        response.body()?.close()
+                        if (cont.isActive) {
+                            cont.resumeWithException(Exception("HTTP ${response.code()}: ${response.message()}"))
+                        }
                     }
-                } else {
-                    cont.resumeWithException(Exception("HTTP ${response.code()}: ${response.message()}"))
+                } catch (t: Throwable) {
+                    if (cont.isActive) cont.resumeWithException(t)
                 }
             }
 
             override fun onFailure(call: Call<ResponseBody>, t: Throwable) {
-                cont.resumeWithException(t)
+                if (cont.isActive) cont.resumeWithException(t)
             }
         })
     }
 }
 
-private fun <T> parse(json: String, dataClass: Class<T>): BaseResponse<T> {
-    val obj = JsonParser().parse(json).asJsonObject
-    val success = obj.get("success")?.asBoolean ?: false
-    val errorCode = obj.get("errorCode")?.asInt ?: 0
-    val errorMessage = obj.get("errorMessage")?.let { if (it.isJsonNull) null else it.asString }
-    val msg = obj.get("msg")?.let { if (it.isJsonNull) null else it.asString }
-    val dataElement = obj.get("data")
-    val data: T? = if (dataElement != null && !dataElement.isJsonNull) {
-        gson.fromJson(dataElement, dataClass)
-    } else null
-    return BaseResponse(success, data, errorCode, errorMessage, msg)
+/**
+ * 响应信封（success / errorCode / errorMessage / msg）的统一安全解析。
+ *
+ * 服务端（或中间的网关、校园网认证页）并不保证永远回标准 JSON：空体、HTML
+ * 拦截页、`[]`、字段类型漂移（`success:"true"`、`errorCode:"12"`）都真实出现过。
+ * 以前这里直接 `asJsonObject` / `asBoolean` / `asInt` 强转，任何一种都会抛
+ * IllegalStateException / NumberFormatException 把调用方打崩——而调用方普遍只按
+ * 「请求失败」处理异常，崩溃和失败完全是两回事。
+ *
+ * 规则：
+ * - 根节点不是 JSON 对象（空体、HTML、数组、null、坏 JSON）→ [IOException]，
+ *   和网络失败走同一条失败路径；
+ * - `success` 只认布尔、字符串 "true"/"false"、数字 1/0。缺失、为 null 或
+ *   其它任何值时，若同时带 errorMessage / msg 或非零 errorCode，按失败
+ *   保留文案（服务端已经把话说清了，抛 IOException 只会把文案丢掉）；
+ *   全无信息才抛 [IOException]，绝不猜成成功；
+ * - `errorCode` 认数字和数字字符串，解析不了按 0；
+ * - `errorMessage` / `msg` 只认基本类型，对象/数组/null 一律当没有；
+ * - 失败响应也尝试解析 `data`：307「已有订单」这类失败里 data 带的
+ *   orderNo/isOwner 正是恢复流程要的，丢掉就永远恢复不了。data 解析
+ *   失败时置 null 并保留 errorMessage，不顶掉服务端的原话。
+ */
+private class Envelope(
+    val root: JsonObject,
+    val success: Boolean,
+    val errorCode: Int,
+    val errorMessage: String?,
+    val msg: String?
+) {
+    fun <T> response(data: T?): BaseResponse<T> =
+        BaseResponse(success, data, errorCode, errorMessage, msg)
 }
 
-private fun <T> parseList(
+private fun parseEnvelope(json: String): Envelope {
+    if (json.isBlank()) throw IOException("Empty response body")
+    val root = try {
+        JsonParser().parse(json)
+    } catch (e: JsonParseException) {
+        throw IOException("Response is not valid JSON", e)
+    }
+    if (root == null || !root.isJsonObject) {
+        throw IOException("Response is not a JSON object")
+    }
+    val obj = root.asJsonObject
+    val errorCode = parseErrorCode(obj.get("errorCode"))
+    val errorMessage = parseMessage(obj.get("errorMessage"))
+    val msg = parseMessage(obj.get("msg"))
+    val hasFailureInfo = errorCode != 0 ||
+        !errorMessage.isNullOrBlank() || !msg.isNullOrBlank()
+    return Envelope(
+        root = obj,
+        success = parseSuccess(obj.get("success"), hasFailureInfo),
+        errorCode = errorCode,
+        errorMessage = errorMessage,
+        msg = msg
+    )
+}
+
+private fun parseSuccess(element: JsonElement?, hasFailureInfo: Boolean): Boolean {
+    fun unparseable(): Boolean {
+        // success 判定不了、但服务端给了错误码/文案：按失败保留文案，
+        // 比抛 IOException 把原话丢掉、让上层只能报「网络异常」强。
+        if (hasFailureInfo) return false
+        throw IOException("Response success field is missing or not parseable")
+    }
+    if (element == null || !element.isJsonPrimitive) return unparseable()
+    val primitive = element.asJsonPrimitive
+    return when {
+        primitive.isBoolean -> primitive.asBoolean
+        primitive.isString -> when (primitive.asString.trim().lowercase()) {
+            "true" -> true
+            "false" -> false
+            else -> unparseable()
+        }
+        primitive.isNumber -> when (primitive.asString.trim().toDoubleOrNull()) {
+            1.0 -> true
+            0.0 -> false
+            else -> unparseable()
+        }
+        else -> unparseable()
+    }
+}
+
+private fun parseErrorCode(element: JsonElement?): Int {
+    if (element == null || !element.isJsonPrimitive) return 0
+    val text = element.asJsonPrimitive.asString.trim()
+    return text.toIntOrNull() ?: text.toDoubleOrNull()?.toInt() ?: 0
+}
+
+private fun parseMessage(element: JsonElement?): String? =
+    element?.takeIf { it.isJsonPrimitive }?.asJsonPrimitive?.asString
+
+internal fun <T> parse(json: String, dataClass: Class<T>): BaseResponse<T> {
+    val envelope = parseEnvelope(json)
+    val dataElement = envelope.root.get("data")
+    val data: T? = if (dataElement != null && !dataElement.isJsonNull) {
+        try {
+            gson.fromJson(dataElement, dataClass)
+        } catch (e: JsonParseException) {
+            // 成功响应 data 坏了是真异常；失败响应 data 坏了只置 null，
+            // errorMessage 还在，不能让解析异常把服务端的原话顶掉。
+            if (envelope.success) {
+                throw IOException("Response data field is not parseable", e)
+            }
+            null
+        }
+    } else null
+    return envelope.response(data)
+}
+
+internal fun <T> parseList(
     json: String,
     elementClass: Class<T>,
     include: (JsonElement) -> Boolean = { true }
 ): BaseResponse<List<T>> {
-    val obj = JsonParser().parse(json).asJsonObject
-    val success = obj.get("success")?.asBoolean ?: false
-    val errorCode = obj.get("errorCode")?.asInt ?: 0
-    val errorMessage = obj.get("errorMessage")?.let { if (it.isJsonNull) null else it.asString }
-    val msg = obj.get("msg")?.let { if (it.isJsonNull) null else it.asString }
-    val dataElement = obj.get("data")
-    val data: List<T>? = if (dataElement != null && !dataElement.isJsonNull && dataElement.isJsonArray) {
-        val result = mutableListOf<T>()
-        for (item in dataElement.asJsonArray) {
-            if (include(item)) result.add(gson.fromJson(item, elementClass))
+    val envelope = parseEnvelope(json)
+    val dataElement = envelope.root.get("data")
+    val data: List<T>? = when {
+        dataElement == null || dataElement.isJsonNull -> null
+        !dataElement.isJsonArray ->
+            if (envelope.success) {
+                throw IOException("Response data field is not a JSON array")
+            } else null
+        else -> {
+            val result = mutableListOf<T>()
+            var malformed = false
+            for (item in dataElement.asJsonArray) {
+                if (item.isJsonNull || !include(item)) continue
+                val parsed = try {
+                    gson.fromJson(item, elementClass)
+                } catch (e: JsonParseException) {
+                    if (envelope.success) {
+                        throw IOException("Response data item is not parseable", e)
+                    }
+                    malformed = true
+                    null
+                }
+                if (parsed != null) result.add(parsed)
+            }
+            if (malformed) null else result
         }
-        result
-    } else null
-    return BaseResponse(success, data, errorCode, errorMessage, msg)
+    }
+    return envelope.response(data)
 }
 
 suspend fun QzxyService.loginSafe(
@@ -354,12 +484,8 @@ suspend fun QzxyService.bluetoothRateOrderSafe(
 )
 
 internal fun parseBleUploadResponse(json: String): BaseResponse<BleUploadData> {
-    val obj = JsonParser().parse(json).asJsonObject
-    val success = obj.get("success")?.asBoolean ?: false
-    val errorCode = obj.get("errorCode")?.asInt ?: 0
-    val errorMessage = obj.get("errorMessage")?.let { if (it.isJsonNull) null else it.asString }
-    val msg = obj.get("msg")?.let { if (it.isJsonNull) null else it.asString }
-    val dataElement = obj.get("data")
+    val envelope = parseEnvelope(json)
+    val dataElement = envelope.root.get("data")
     val data = if (dataElement != null && dataElement.isJsonObject) {
         val d = dataElement.asJsonObject
         fun str(vararg keys: String): String? = keys.firstNotNullOfOrNull { k ->
@@ -380,7 +506,7 @@ internal fun parseBleUploadResponse(json: String): BaseResponse<BleUploadData> {
             fishTime = str("fishTime", "consumeTime")
         )
     } else null
-    return BaseResponse(success, data, errorCode, errorMessage, msg)
+    return envelope.response(data)
 }
 
 suspend fun QzxyService.bluetoothUploadDataSafe(

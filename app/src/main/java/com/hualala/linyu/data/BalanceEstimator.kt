@@ -79,25 +79,35 @@ object BalanceEstimator {
         else -> "余额"
     }
 
-    /** 账单里的日期字符串 → 毫秒时间戳；解析不了返回 0，会被当成「早于填余额的时刻」而不计入 */
-    fun billTimeMs(consumeDate: String): Long = try {
-        java.time.LocalDateTime.parse(consumeDate.replace(" ", "T"))
-            .atZone(java.time.ZoneId.systemDefault()).toInstant().toEpochMilli()
-    } catch (_: Exception) {
-        0L
-    }
+    /**
+     * 账单里的日期字符串 → 毫秒时间戳；解析不了返回 0，会被当成「早于填余额的时刻」而不计入。
+     *
+     * 走 [BillDateParser] 这一份统一实现，不要再在这里另写一套 ISO 解析——
+     * 两套格式认的范围不一致时，同一条账单排序和估算会得出不同结论。
+     */
+    fun billTimeMs(consumeDate: String?): Long =
+        consumeDate?.let { BillDateParser.toEpochMillis(it) } ?: 0L
 
     /** App 内用：直接吃接口返回的账单。有真实余额就直接返回它 */
     fun estimate(bills: List<BillItem>): Double? = realBalance() ?: estimateManually(bills)
 
-    /** 账单页的一卡通视图在两种真实余额都不可用时可以显示手动估算值。 */
+    /**
+     * 账单页的一卡通视图在两种真实余额都不可用时可以显示手动估算值。
+     * 基线早于账单覆盖窗口（只加载最近三个月）时估算必然虚高，返回 null。
+     */
     fun estimateManually(bills: List<BillItem>): Double? =
         PrefsHelper.manualBalance()?.estimate(billEntries(bills))
 
+    /** 手动基线是否已超窗失效（界面据此提示重新填写，而不是显示虚高估算）。 */
+    fun manualBalanceStale(): Boolean =
+        PrefsHelper.manualBalance()?.isOutsideCoverage() == true
+
     private fun billEntries(bills: List<BillItem>): List<Pair<Long, Double>> =
         bills.map {
-            billTimeMs(it.consumeBillDTO.consumeDate) to
-                (it.consumeBillDTO.consumeMoney.toDoubleOrNull() ?: 0.0)
+            // consumeDate 坏掉时退到 dealDate/createTime 估算，
+            // 原字段不回写（见 BillHistoryCache.effectiveTimeMs）。
+            BillHistoryCache.effectiveTimeMs(it.consumeBillDTO) to
+                (it.consumeBillDTO.consumeMoney?.toDoubleOrNull() ?: 0.0)
         }
 
     /**

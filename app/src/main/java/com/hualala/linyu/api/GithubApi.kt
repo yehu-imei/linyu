@@ -1,5 +1,7 @@
 package com.hualala.linyu.api
 
+import com.google.gson.JsonArray
+import com.google.gson.JsonObject
 import com.google.gson.JsonParser
 import com.hualala.linyu.utils.AppLogger
 import kotlinx.coroutines.Dispatchers
@@ -125,7 +127,7 @@ object GithubApi {
         val json = getJson("/repos/$REPO/releases?per_page=10") ?: return emptyList()
         return try {
             JsonParser.parseString(json).asJsonArray
-                .map { el -> parseRelease(el.asJsonObject) }
+                .mapNotNull { el -> (el as? JsonObject)?.let(::parseRelease) }
                 .filterNot { it.prerelease }
         } catch (e: Exception) {
             AppLogger.e("解析 GitHub releases 失败", e)
@@ -133,42 +135,78 @@ object GithubApi {
         }
     }
 
-    private fun parseRelease(o: com.google.gson.JsonObject): GithubRelease = GithubRelease(
-        tagName = o.get("tag_name")?.asString ?: "",
-        name = o.get("name")?.asString ?: "",
-        body = o.get("body")?.asString ?: "",
-        publishedAt = o.get("published_at")?.asString ?: "",
-        htmlUrl = o.get("html_url")?.asString ?: "",
-        prerelease = o.get("prerelease")?.asBoolean ?: false,
-        assets = o.getAsJsonArray("assets")?.mapNotNull { el ->
-            val a = el.asJsonObject
-            val url = a.get("browser_download_url")?.asString
-            val name = a.get("name")?.asString
-            // 没有下载直链的附件直接跳过——没它就没法下载
-            if (url.isNullOrEmpty() || name.isNullOrEmpty()) null
-            else GithubAsset(name, url, a.get("size")?.asLong ?: 0L)
-        } ?: emptyList()
-    )
+    /**
+     * 解析一条 Release；tag 为空、或 prerelease 不是布尔（字符串 "true"
+     * 这类）时返回 null 滤掉——前者没法比版本/拼下载链，后者若按
+     * false 处理会把预发布误报成正式版提示所有人更新。prerelease 为
+     * JSON null/缺失仍按 false（既有口径）。
+     */
+    internal fun parseRelease(o: JsonObject): GithubRelease? {
+        if (o.stringOrEmpty("tag_name").isBlank()) return null
+        val prereleaseElement = o.get("prerelease")
+        if (prereleaseElement != null && !prereleaseElement.isJsonNull &&
+            !(prereleaseElement.isJsonPrimitive && prereleaseElement.asJsonPrimitive.isBoolean)
+        ) return null
+        return GithubRelease(
+            tagName = o.stringOrEmpty("tag_name"),
+            // Release 没填标题/正文时 GitHub 返回 "name": null / "body": null，
+            // 必须按空字符串处理，不能让整条 Release（乃至整个列表）解析失败
+            name = o.stringOrEmpty("name"),
+            body = o.stringOrEmpty("body"),
+            publishedAt = o.stringOrEmpty("published_at"),
+            htmlUrl = o.stringOrEmpty("html_url"),
+            prerelease = o.booleanOrFalse("prerelease"),
+            assets = (o.get("assets") as? JsonArray)?.mapNotNull { el ->
+                val a = el as? JsonObject ?: return@mapNotNull null
+                val url = a.stringOrNull("browser_download_url")
+                val name = a.stringOrNull("name")
+                // 没有下载直链的附件直接跳过——没它就没法下载
+                if (url.isNullOrEmpty() || name.isNullOrEmpty()) null
+                else GithubAsset(name, url, a.longOrZero("size"))
+            } ?: emptyList()
+        )
+    }
 
     /** 仓库信息；失败返回 null */
     suspend fun fetchRepoInfo(): GithubRepoInfo? {
         val json = getJson("/repos/$REPO") ?: return null
         return try {
-            val o = JsonParser.parseString(json).asJsonObject
-            val owner = o.getAsJsonObject("owner")
-            GithubRepoInfo(
-                fullName = o.get("full_name")?.asString ?: REPO,
-                description = o.get("description")?.asString ?: "",
-                stars = o.get("stargazers_count")?.asInt ?: 0,
-                ownerLogin = owner?.get("login")?.asString ?: "",
-                ownerAvatar = owner?.get("avatar_url")?.asString ?: "",
-                htmlUrl = o.get("html_url")?.asString ?: "https://github.com/$REPO"
-            )
+            parseRepoInfo(JsonParser.parseString(json).asJsonObject)
         } catch (e: Exception) {
             AppLogger.e("解析 GitHub 仓库信息失败", e)
             null
         }
     }
+
+    internal fun parseRepoInfo(o: JsonObject): GithubRepoInfo {
+        val owner = o.get("owner") as? JsonObject
+        return GithubRepoInfo(
+            fullName = o.stringOrNull("full_name") ?: REPO,
+            // 仓库没写简介时 GitHub 返回 "description": null，同上按空字符串处理
+            description = o.stringOrEmpty("description"),
+            stars = o.intOrZero("stargazers_count"),
+            ownerLogin = owner?.stringOrEmpty("login") ?: "",
+            ownerAvatar = owner?.stringOrEmpty("avatar_url") ?: "",
+            htmlUrl = o.stringOrNull("html_url") ?: "https://github.com/$REPO"
+        )
+    }
+
+    // Gson 里显式 null 是 JsonNull 而不是 Kotlin null：o.get("name")?.asString
+    // 对 "name": null 会在 JsonNull.asString 上抛 UnsupportedOperationException，
+    // ?. 挡不住。所以所有字段都先确认是对应类型的 JsonPrimitive 再取值。
+    private fun JsonObject.stringOrNull(key: String): String? =
+        get(key)?.takeIf { it.isJsonPrimitive && it.asJsonPrimitive.isString }?.asString
+
+    private fun JsonObject.stringOrEmpty(key: String): String = stringOrNull(key) ?: ""
+
+    private fun JsonObject.booleanOrFalse(key: String): Boolean =
+        get(key)?.takeIf { it.isJsonPrimitive && it.asJsonPrimitive.isBoolean }?.asBoolean ?: false
+
+    private fun JsonObject.longOrZero(key: String): Long =
+        get(key)?.takeIf { it.isJsonPrimitive && it.asJsonPrimitive.isNumber }?.asLong ?: 0L
+
+    private fun JsonObject.intOrZero(key: String): Int =
+        get(key)?.takeIf { it.isJsonPrimitive && it.asJsonPrimitive.isNumber }?.asInt ?: 0
 
     /** 仓库主页（降级跳转用，不依赖网络） */
     const val REPO_URL = "https://github.com/$REPO"

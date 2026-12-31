@@ -4,6 +4,7 @@ package com.hualala.linyu.ui
 
 import android.content.Intent
 import android.os.Build
+import android.os.SystemClock
 import android.provider.Settings
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -208,15 +209,21 @@ internal fun UseCodeRedeemDialog(
     var swapping by remember { mutableStateOf(false) }
     var claiming by remember { mutableStateOf(false) }
     var leftSec by remember { mutableStateOf(RedeemTtlSec) }
+    // 候选码的领取截止时刻（elapsedRealtime）。服务端在 generate 时就开始
+    // 计 3 分钟，所以起算点是**发起换码**那一刻，不是响应回来那一刻；
+    // 以前响应回来才从 180 递减，网络慢几秒就显示「还有时间」但其实已过期，
+    // delay(1000) 的调度误差还会让显示越走越慢。
+    var candidateDeadlineMs by remember { mutableStateOf<Long?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
 
-    // 每换出一个新码就重置倒计时。key 用 candidate，换一次重新计一次
-    LaunchedEffect(candidate) {
-        if (candidate == null) return@LaunchedEffect
-        leftSec = RedeemTtlSec
-        while (leftSec > 0) {
-            delay(1000)
-            leftSec--
+    // key 用 deadline：换出同一个码字符串时也能重新计时
+    LaunchedEffect(candidateDeadlineMs) {
+        val deadline = candidateDeadlineMs ?: return@LaunchedEffect
+        while (true) {
+            val now = SystemClock.elapsedRealtime()
+            leftSec = CountdownDeadline.secondsLeft(deadline, now)
+            if (leftSec <= 0) break
+            delay(CountdownDeadline.millisUntilNextSecond(deadline, now).coerceAtLeast(1L))
         }
     }
 
@@ -230,10 +237,15 @@ internal fun UseCodeRedeemDialog(
                 error = "当前无法换码"
                 swapping = false
             } else {
+                val requestedAtMs = SystemClock.elapsedRealtime()
                 viewModel.generateUseCode { r ->
                     if (r == null) error = viewModel.useCodeError ?: "换码失败，请重试"
                     else {
                         candidate = r.first
+                        candidateDeadlineMs = requestedAtMs + RedeemTtlSec * 1_000L
+                        leftSec = CountdownDeadline.secondsLeft(
+                            candidateDeadlineMs!!, SystemClock.elapsedRealtime()
+                        )
                     }
                     remainTimes = r?.second?.takeIf { it >= 0 } ?: viewModel.useCodeRemaining
                     swapping = false
@@ -362,6 +374,15 @@ internal fun UseCodeRedeemDialog(
                     onClick = {
                         val c = candidate ?: return@TextButton
                         if (viewModel == null) return@TextButton
+                        // 点击时按 deadline 复核：切后台回来 tick 可能还没醒，
+                        // 不能凭过期的 leftSec 把已作废的码领下去
+                        val deadline = candidateDeadlineMs
+                        if (deadline != null) {
+                            leftSec = CountdownDeadline.secondsLeft(
+                                deadline, SystemClock.elapsedRealtime()
+                            )
+                            if (leftSec <= 0) return@TextButton
+                        }
                         claiming = true
                         error = null
                         viewModel.claimUseCode(c) { ok ->

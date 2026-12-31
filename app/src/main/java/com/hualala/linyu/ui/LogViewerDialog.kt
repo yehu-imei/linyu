@@ -28,7 +28,11 @@ import androidx.compose.ui.window.Dialog
 import androidx.core.content.FileProvider
 import com.hualala.linyu.utils.AppLogger
 import com.hualala.linyu.ui.theme.AppColors
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 
 /**
@@ -37,10 +41,25 @@ import java.io.File
 @Composable
 fun LogViewerDialog(onDismiss: () -> Unit) {
     val context = LocalContext.current
-    var logs by remember { mutableStateOf(AppLogger.getLogs()) }
+    var logs by remember { mutableStateOf<List<String>>(emptyList()) }
+    var loading by remember { mutableStateOf(true) }
     val scrollState = rememberScrollState()
     val density = LocalDensity.current
     val scope = rememberCoroutineScope()
+    var exporting by remember { mutableStateOf(false) }
+    var clearing by remember { mutableStateOf(false) }
+    // 弹窗关掉后异步导出不能再把分享面板拉起来
+    val alive = remember { mutableStateOf(true) }
+    DisposableEffect(Unit) {
+        onDispose { alive.value = false }
+    }
+    LaunchedEffect(Unit) {
+        val loaded = withContext(Dispatchers.IO) { AppLogger.recentLogs(EXPORT_MAX_LINES) }
+        if (alive.value) {
+            logs = loaded
+            loading = false
+        }
+    }
     // 固定高度（屏幕 85%），避免日志数量变化时弹窗高度"突然伸展"
     val config = LocalConfiguration.current
     val dialogHeight = (config.screenHeightDp * 0.85f).dp
@@ -68,11 +87,18 @@ fun LogViewerDialog(onDismiss: () -> Unit) {
 
                 // 日志内容 + 右侧滚动条
                 Box(Modifier.weight(1f).fillMaxWidth()) {
-                    if (logs.isEmpty()) {
-                        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                            Text("暂无日志", color = AppColors.TextSecondary)
+                    when {
+                        loading -> {
+                            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                CircularProgressIndicator(color = AppColors.Accent)
+                            }
                         }
-                    } else {
+                        logs.isEmpty() -> {
+                            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                Text("暂无日志", color = AppColors.TextSecondary)
+                            }
+                        }
+                        else -> {
                         Column(
                             Modifier.fillMaxSize()
                                 .padding(start = 14.dp, end = 14.dp, top = 8.dp, bottom = 8.dp)
@@ -126,6 +152,7 @@ fun LogViewerDialog(onDismiss: () -> Unit) {
                                 )
                             }
                         }
+                        }
                     }
                 }
 
@@ -136,16 +163,48 @@ fun LogViewerDialog(onDismiss: () -> Unit) {
                     horizontalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
                     OutlinedButton(
-                        onClick = { AppLogger.clear(); logs = emptyList() },
+                        // clear() 会 flush 并等文件锁，放 IO 线程免得主线程冻结。
+                        // 清空与导出互斥：导出读尾部时清空会导出空/半截文件，
+                        // 清空后导出又会把刚清掉的日志分享出去。
+                        onClick = {
+                            if (loading || clearing || exporting) return@OutlinedButton
+                            clearing = true
+                            scope.launch {
+                                try {
+                                    withContext(Dispatchers.IO) { AppLogger.clear() }
+                                    if (alive.value) logs = emptyList()
+                                } finally {
+                                    clearing = false
+                                }
+                            }
+                        },
+                        enabled = !loading && !clearing && !exporting,
                         modifier = Modifier.weight(1f),
                         shape = RoundedCornerShape(12.dp)
                     ) { Text("清空") }
                     Button(
-                        onClick = { exportLogs(context) },
+                        onClick = {
+                            if (loading || exporting || clearing) return@Button
+                            exporting = true
+                            scope.launch {
+                                try {
+                                    val exported = prepareLogExportData(context)
+                                    // 导出期间弹窗已关：别在用户离开后突然拉起分享
+                                    ensureActive()
+                                    if (exported != null && alive.value) {
+                                        logs = exported.lines
+                                        shareFile(context, exported.file)
+                                    }
+                                } finally {
+                                    exporting = false
+                                }
+                            }
+                        },
+                        enabled = !loading && !exporting && !clearing,
                         modifier = Modifier.weight(1f),
                         shape = RoundedCornerShape(12.dp),
                         colors = ButtonDefaults.buttonColors(containerColor = AppColors.Accent)
-                    ) { Text("导出/分享", color = Color.White) }
+                    ) { Text(if (exporting) "导出中…" else "导出/分享", color = Color.White) }
                 }
             }
         }
@@ -160,25 +219,36 @@ fun LogViewerDialog(onDismiss: () -> Unit) {
  */
 private const val EXPORT_MAX_LINES = 500
 
-/** 通过 FileProvider 导出日志，调起系统分享（微信/QQ 等） */
-fun exportLogs(context: Context) {
+private data class LogExportData(
+    val file: File,
+    val lines: List<String>
+)
+
+/**
+ * 在 IO 线程准备导出文件（读最近日志 + 写临时文件），并返回实际写入的行快照，
+ * 供弹窗同步展示，确保「看到的」与「导出的」逐行一致。
+ */
+private suspend fun prepareLogExportData(context: Context): LogExportData? = withContext(Dispatchers.IO) {
     try {
-        // 优先取**文件末尾**若干行——那才是包含最新崩溃/报错的部分。
-        // 取不到（文件不存在）时退回内存缓冲。
-        val lines = AppLogger.tailLines(EXPORT_MAX_LINES)
-            .ifEmpty { AppLogger.getLogs() }
+        val lines = AppLogger.recentLogs(EXPORT_MAX_LINES)
         if (lines.isEmpty()) {
             AppLogger.w("没有可导出的日志")
-            return
+            return@withContext null
         }
         // 写成临时文件再分享，避免把原始日志文件本身暴露出去
         val tmp = File(context.cacheDir, "linyu_log_${System.currentTimeMillis()}.txt")
         tmp.writeText(lines.joinToString("\n"))
-        shareFile(context, tmp)
+        LogExportData(tmp, lines)
+    } catch (e: CancellationException) {
+        throw e
     } catch (e: Exception) {
         AppLogger.e("导出日志失败", e)
+        null
     }
 }
+
+/** 保持兼容的导出入口（供其他调用方使用）。 */
+suspend fun prepareLogExport(context: Context): File? = prepareLogExportData(context)?.file
 
 private fun shareFile(context: Context, file: File) {
     val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)

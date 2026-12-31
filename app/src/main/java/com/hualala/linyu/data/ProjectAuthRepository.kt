@@ -46,10 +46,10 @@ object ProjectAuthRepository {
     }
 
     fun rememberDevice(device: DeviceInfo, session: ProjectAuthContext = NetworkModule.session()) {
-        if (device.snCode.isBlank()) return
+        val snCode = device.snCode?.takeIf { it.isNotBlank() } ?: return
         synchronized(this) {
             val old = current(session)
-            save(old.copy(devices = old.devices + (device.snCode to device)), session)
+            save(old.copy(devices = old.devices + (snCode to device)), session)
         }
     }
 

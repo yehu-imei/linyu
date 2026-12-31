@@ -193,6 +193,26 @@ object Notifier {
         return n
     }
 
+    /**
+     * 「正在开启…」：小组件 / 磁贴云端开阀委托给前台服务时挂的过渡通知。
+     * 和 [showStopping] 同理——先挂上这条，服务才是前台服务，
+     * 开阀的网络往返才不受广播 `goAsync()` 约 10 秒预算的限制。
+     */
+    fun showStarting(context: Context, deviceName: String): android.app.Notification {
+        if (!PrefsHelper.notifyEnabled || !PrefsHelper.notifyInUse) return minimal(context)
+        ensureChannels(context)
+        val n = NotificationCompat.Builder(context, CHANNEL_IN_USE)
+            .setSmallIcon(R.drawable.ic_notify_shower)
+            .setContentTitle("正在开启 · $deviceName")
+            .setContentText("确认开阀中…")
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .build()
+        notify(context, ID_IN_USE, n)
+        return n
+    }
+
     fun cancelInUse(context: Context) {
         runCatching { NotificationManagerCompat.from(context).cancel(ID_IN_USE) }
     }

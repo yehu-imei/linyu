@@ -38,18 +38,34 @@ class BluetoothScanner(
         onScanTimeout?.invoke(ok)
     }
 
+    /** 本轮扫描已记过日志的近似冒充设备，避免广播回调刷屏。 */
+    private val loggedNearMisses = mutableSetOf<String>()
+
     private val scanCallback = object : ScanCallback() {
         @SuppressLint("MissingPermission")
         override fun onScanResult(callbackType: Int, result: ScanResult) {
             val device = result.device
             val deviceName = result.scanRecord?.deviceName ?: device.name ?: return
-            if (deviceName.contains("KLCXKJ-Water", ignoreCase = true)) {
+            // 只按广播名判定。FF00 是连接后 GATT 里的服务，不一定出现在
+            // 广播包里，拿广播 UUID 硬过滤会把真设备整批挡掉；UUID 只留给
+            // 下面近似名的排查日志，不参与拦截（见 BluetoothDeviceNamePolicy）。
+            val advertisedUuids = result.scanRecord?.serviceUuids?.map { it.uuid }
+            if (BluetoothDeviceNamePolicy.isCandidate(deviceName)) {
                 onDeviceFound(
                     NearbyDevice(
                         name = deviceName,
                         mac = device.address,
                         rssi = result.rssi
                     )
+                )
+            } else if (BluetoothDeviceNamePolicy.isNearMiss(deviceName) &&
+                loggedNearMisses.add("${device.address}|$deviceName")
+            ) {
+                // 留一条日志：真机若因固件改了广播名/服务 UUID 被这里挡下，
+                // 排查时能从日志里看到它长什么样，而不是只看到「扫不到」。
+                AppLogger.w(
+                    "BLE 忽略近似设备名 name=$deviceName mac=${device.address} " +
+                        "uuids=${advertisedUuids.orEmpty()}"
                 )
             }
         }
@@ -78,6 +94,7 @@ class BluetoothScanner(
             .build()
 
         callbackDelivered = false
+        loggedNearMisses.clear()
         isScanning = true
         // 硬件过滤器精确匹配可能漏掉设备，靠回调里的软件过滤兜底
         activeScanner.startScan(null, settings, scanCallback)
@@ -105,5 +122,33 @@ class BluetoothScanner(
         if (!isScanning) return
         isScanning = false
         scanner?.stopScan(scanCallback)
+    }
+}
+
+/**
+ * 扫描层判定一台广播设备是不是热水器。
+ *
+ * 只要求广播名（trim 后）**包含** `KLCXKJ-Water`，不拿广播服务 UUID
+ * 二次确认、也不要求名字以它开头：没有多固件样本证明广播名永远以
+ * 该串开头，固件在前面加楼栋/批次前缀、或带空白时，startsWith 硬过滤
+ * 会和之前的 UUID 硬过滤一样把真设备整批挡在列表外，表现为
+ * 「未发现附近设备」且根本走不到查台账那一步。改名冒充的设备即便
+ * 混进列表，后续查台账 / 连接验 FF00/FF01/FF02 也会把它筛掉；
+ * 列表多一台查不到台账的设备，远比真机扫不到代价小。
+ */
+internal object BluetoothDeviceNamePolicy {
+    private const val DEVICE_NAME_MARKER = "KLCXKJ-Water"
+
+    fun isCandidate(deviceName: String): Boolean =
+        deviceName.trim().contains(DEVICE_NAME_MARKER, ignoreCase = true)
+
+    /**
+     * 名字像热水器但没通过判定，值得记一条日志。
+     * 判定已降为 contains 后，近似名只剩「含标记的近似拼写」这类
+     * 排查线索：含 Water 却不含完整标记的名字记一条，方便真机改名时定位。
+     */
+    fun isNearMiss(deviceName: String): Boolean {
+        val name = deviceName.trim()
+        return !isCandidate(name) && name.contains("KLCXKJ", ignoreCase = true)
     }
 }

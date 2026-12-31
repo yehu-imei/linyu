@@ -3,6 +3,8 @@ package com.hualala.linyu.utils
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Matrix
+import android.media.ExifInterface
 import android.net.Uri
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
@@ -11,6 +13,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.ByteArrayInputStream
 import java.io.File
 
 /**
@@ -28,12 +31,13 @@ object BackgroundManager {
     const val SCOPE_HOME = "home"
     const val SCOPE_SHOWER = "shower"
 
+    const val MAX_THEME_COLORS = 5
     private const val MAX_DIM = 2560 // 背景最大边（px）
 
     // 每套背景各自缓存
     private val cache = HashMap<String, ImageBitmap?>()
     private val cacheStamp = HashMap<String, Long>()
-    private val themeColorCache = HashMap<String, Int?>()
+    private val themeColorsCache = HashMap<String, List<Int>>()
     private var pluginDataVersion = 0
     private val preloadScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -45,6 +49,10 @@ object BackgroundManager {
     /** 纯内存命中查询，不在主线程触发 File.exists / lastModified 磁盘系统调用 */
     @Synchronized
     fun peekCached(scope: String): ImageBitmap? = cache[scope]
+
+    /** 纯内存读取已缓存的提取主题色列表，避免在主线程触发磁盘 I/O */
+    @Synchronized
+    fun peekThemeColors(scope: String): List<Int> = themeColorsCache[scope].orEmpty()
 
     /** 启动阶段后台预热已启用的自定义背景，不阻塞首帧 */
     fun preloadEnabledAsync(context: Context) {
@@ -67,7 +75,7 @@ object BackgroundManager {
                 val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
                     ?: return@withContext false
                 val bmp = decodeScaled(bytes, MAX_DIM) ?: return@withContext false
-                val extractedColor = extractThemeColorFromBitmap(bmp)
+                val extractedColors = extractThemeColorsFromBitmap(bmp)
                 var retainedInCache = false
                 try {
                     val file = imageFile(context, scope)
@@ -78,7 +86,7 @@ object BackgroundManager {
                         }
                         cache[scope] = bmp.asImageBitmap()
                         cacheStamp[scope] = file.lastModified()
-                        themeColorCache[scope] = extractedColor
+                        themeColorsCache[scope] = extractedColors
                         retainedInCache = true
                     }
                     true
@@ -98,7 +106,7 @@ object BackgroundManager {
         val f = imageFile(context, scope)
         if (!f.exists()) {
             cache[scope] = null
-            themeColorCache.remove(scope)
+            themeColorsCache.remove(scope)
             return null
         }
         val stamp = f.lastModified()
@@ -123,7 +131,7 @@ object BackgroundManager {
         if (removed) {
             cache.remove(scope)
             cacheStamp.remove(scope)
-            themeColorCache.remove(scope)
+            themeColorsCache.remove(scope)
         }
         return removed
     }
@@ -141,66 +149,179 @@ object BackgroundManager {
     }
 
     /**
-     * 从当前背景图提取「UI 可用的主题色」。
+     * 从当前背景图提取占比最高的若干「UI 可用的主题色」（按占比降序，且经过色相/明度去重）。
      *
-     * 做法：缩到 48×48 → 颜色量化统计 → 过滤过暗/过亮/过灰 → 取占比最高的 →
-     * 再把饱和度/亮度夹到适合 UI 的范围（不直接使用原图颜色）。
-     * 失败返回 null。
+     * 做法：缩到 48×48 → 颜色量化统计 → 过滤过暗/过亮/过灰/透明 →
+     * 夹到适合 UI 的饱和度/亮度范围 → 按视觉区分度去重选取前 [maxColors] 个。
      */
-    fun extractThemeColor(context: Context, scope: String): Int? {
+    fun extractThemeColors(
+        context: Context,
+        scope: String,
+        maxColors: Int = MAX_THEME_COLORS
+    ): List<Int> {
+        if (maxColors <= 0) return emptyList()
         synchronized(this) {
-            if (themeColorCache.containsKey(scope)) return themeColorCache[scope]
+            themeColorsCache[scope]?.let { return it.take(maxColors) }
         }
         val f = imageFile(context, scope)
-        if (!f.exists()) return null
+        if (!f.exists()) return emptyList()
         return try {
-            val src = BitmapFactory.decodeFile(f.absolutePath) ?: return null
-            val color = try {
-                extractThemeColorFromBitmap(src)
+            val src = BitmapFactory.decodeFile(f.absolutePath) ?: return emptyList()
+            val colors = try {
+                extractThemeColorsFromBitmap(src, MAX_THEME_COLORS)
             } finally {
                 src.recycle()
             }
-            synchronized(this) { themeColorCache[scope] = color }
-            color
+            synchronized(this) { themeColorsCache[scope] = colors }
+            colors.take(maxColors)
         } catch (e: Exception) {
             AppLogger.e("提取主题色失败", e)
-            null
+            emptyList()
         }
     }
 
-    private fun extractThemeColorFromBitmap(src: Bitmap): Int? = try {
+    /**
+     * 从当前背景图提取主「UI 可用的主题色」。失败返回 null。
+     */
+    fun extractThemeColor(context: Context, scope: String): Int? =
+        extractThemeColors(context, scope).firstOrNull()
+
+    private fun extractThemeColorsFromBitmap(
+        src: Bitmap,
+        maxColors: Int = MAX_THEME_COLORS
+    ): List<Int> = try {
         val small = Bitmap.createScaledBitmap(src, 48, 48, true)
         val pixels = IntArray(48 * 48)
         small.getPixels(pixels, 0, 48, 0, 0, 48, 48)
         if (small !== src) small.recycle()
+        extractThemeColorsFromArgb(pixels, maxColors)
+    } catch (e: Exception) {
+        AppLogger.e("提取主题色失败", e)
+        emptyList()
+    }
 
-        // 每通道按 32 一档量化后统计
+    /**
+     * 纯 Kotlin 实现的调色板提取（不依赖 android.graphics.Color，便于 JVM 单元测试）。
+     */
+    internal fun extractThemeColorsFromArgb(
+        pixels: IntArray,
+        maxColors: Int = MAX_THEME_COLORS
+    ): List<Int> {
+        if (pixels.isEmpty() || maxColors <= 0) return emptyList()
+
+        // 每通道按 32 一档量化并取档位中点，避免颜色整体偏暗
         val counts = HashMap<Int, Int>()
         for (p in pixels) {
-            val q = android.graphics.Color.rgb(
-                (android.graphics.Color.red(p) / 32) * 32,
-                (android.graphics.Color.green(p) / 32) * 32,
-                (android.graphics.Color.blue(p) / 32) * 32
-            )
+            val a = (p ushr 24) and 0xFF
+            if (a < 128) continue
+            val r = ((((p ushr 16) and 0xFF) / 32) * 32 + 16).coerceAtMost(255)
+            val g = ((((p ushr 8) and 0xFF) / 32) * 32 + 16).coerceAtMost(255)
+            val b = (((p and 0xFF) / 32) * 32 + 16).coerceAtMost(255)
+            val q = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
             counts[q] = (counts[q] ?: 0) + 1
         }
 
-        val hsv = FloatArray(3)
-        val best = counts.entries
-            .filter { (c, _) ->
-                android.graphics.Color.colorToHSV(c, hsv)
-                hsv[1] > 0.15f && hsv[2] > 0.20f && hsv[2] < 0.95f
+        val candidates = ArrayList<ThemeColorCandidate>()
+        for ((argb, count) in counts) {
+            val r = (argb ushr 16) and 0xFF
+            val g = (argb ushr 8) and 0xFF
+            val b = argb and 0xFF
+            val hsv = rgbToHsv(r, g, b)
+            if (hsv[1] > 0.15f && hsv[2] > 0.20f && hsv[2] < 0.95f) {
+                candidates.add(
+                    ThemeColorCandidate(
+                        h = hsv[0],
+                        s = hsv[1].coerceIn(0.35f, 0.75f),
+                        v = hsv[2].coerceIn(0.45f, 0.85f),
+                        count = count
+                    )
+                )
             }
-            .maxByOrNull { it.value }?.key ?: return null
+        }
+        if (candidates.isEmpty()) return emptyList()
 
-        // 调整到适合 UI 的饱和度 / 亮度
-        android.graphics.Color.colorToHSV(best, hsv)
-        hsv[1] = hsv[1].coerceIn(0.35f, 0.75f)
-        hsv[2] = hsv[2].coerceIn(0.45f, 0.85f)
-        android.graphics.Color.HSVToColor(hsv)
-    } catch (e: Exception) {
-        AppLogger.e("提取主题色失败", e)
-        null
+        candidates.sortByDescending { it.count }
+
+        val selected = ArrayList<ThemeColorCandidate>(maxColors)
+        // 第一轮：优先挑色相或明度/饱和度拉开差距的色彩
+        for (cand in candidates) {
+            if (selected.size >= maxColors) break
+            val distinct = selected.all { picked ->
+                hueDistance(cand.h, picked.h) >= 28f ||
+                    (kotlin.math.abs(cand.s - picked.s) + kotlin.math.abs(cand.v - picked.v)) >= 0.30f
+            }
+            if (distinct) selected.add(cand)
+        }
+
+        // 第二轮：若颜色不足 3 个，适当放宽阈值以补充可选色阶
+        val fallbackTarget = minOf(3, maxColors)
+        if (selected.size < fallbackTarget) {
+            for (cand in candidates) {
+                if (selected.size >= fallbackTarget) break
+                val distinct = selected.all { picked ->
+                    hueDistance(cand.h, picked.h) >= 14f ||
+                        kotlin.math.abs(cand.v - picked.v) >= 0.15f ||
+                        kotlin.math.abs(cand.s - picked.s) >= 0.18f
+                }
+                if (distinct) selected.add(cand)
+            }
+        }
+
+        val result = ArrayList<Int>(selected.size)
+        val seen = HashSet<Int>()
+        for (cand in selected) {
+            val argb = hsvToArgb(cand.h, cand.s, cand.v)
+            if (seen.add(argb)) result.add(argb)
+        }
+        return result
+    }
+
+    private data class ThemeColorCandidate(
+        val h: Float,
+        val s: Float,
+        val v: Float,
+        val count: Int
+    )
+
+    private fun hueDistance(h1: Float, h2: Float): Float {
+        val diff = kotlin.math.abs(h1 - h2) % 360f
+        return minOf(diff, 360f - diff)
+    }
+
+    private fun rgbToHsv(rInt: Int, gInt: Int, bInt: Int): FloatArray {
+        val r = rInt / 255f
+        val g = gInt / 255f
+        val b = bInt / 255f
+        val max = maxOf(r, g, b)
+        val min = minOf(r, g, b)
+        val delta = max - min
+        val h = when {
+            delta == 0f -> 0f
+            max == r -> 60f * (((g - b) / delta) % 6f)
+            max == g -> 60f * (((b - r) / delta) + 2f)
+            else -> 60f * (((r - g) / delta) + 4f)
+        }.let { if (it < 0f) it + 360f else it }
+        val s = if (max == 0f) 0f else delta / max
+        return floatArrayOf(h, s, max)
+    }
+
+    private fun hsvToArgb(hRaw: Float, s: Float, v: Float): Int {
+        val h = ((hRaw % 360f) + 360f) % 360f
+        val c = v * s
+        val x = c * (1f - kotlin.math.abs(((h / 60f) % 2f) - 1f))
+        val m = v - c
+        val (rf, gf, bf) = when {
+            h < 60f -> Triple(c, x, 0f)
+            h < 120f -> Triple(x, c, 0f)
+            h < 180f -> Triple(0f, c, x)
+            h < 240f -> Triple(0f, x, c)
+            h < 300f -> Triple(x, 0f, c)
+            else -> Triple(c, 0f, x)
+        }
+        val r = ((rf + m) * 255f + 0.5f).toInt().coerceIn(0, 255)
+        val g = ((gf + m) * 255f + 0.5f).toInt().coerceIn(0, 255)
+        val b = ((bf + m) * 255f + 0.5f).toInt().coerceIn(0, 255)
+        return (0xFF shl 24) or (r shl 16) or (g shl 8) or b
     }
 
     private fun decodeScaled(bytes: ByteArray, maxDim: Int): Bitmap? {
@@ -209,6 +330,45 @@ object BackgroundManager {
         var sample = 1
         while (bounds.outWidth / sample > maxDim || bounds.outHeight / sample > maxDim) sample *= 2
         val opts = BitmapFactory.Options().apply { inSampleSize = sample }
-        return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+        val decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts) ?: return null
+
+        // ⚠️ BitmapFactory 不看 EXIF：竖拍的相机照片很多是横向存储 +
+        // `Orientation=6/8`，不旋转直接用就是横过来的。而且 [saveFromUri] 会把
+        // 解码结果重编码成 JPEG 存进私有目录（不带 EXIF），方向信息一旦丢掉，
+        // 之后 [loadBitmap] 再怎么读也救不回来——所以必须在存图这一步就转正。
+        // 处理方式与扫码相册解码（QrScanActivity.loadBitmapForDecode）保持一致：
+        // 用框架自带的 `android.media.ExifInterface`（API 24+，minSdk 26 够用），
+        // 只处理 90/180/270 旋转。旋转只是交换宽高，最大边不变，采样结果仍满足 [MAX_DIM]。
+        val degrees = exifRotationDegrees(bytes)
+        if (degrees == 0) return decoded
+        val matrix = Matrix().apply { postRotate(degrees.toFloat()) }
+        return try {
+            val rotated = Bitmap.createBitmap(decoded, 0, 0, decoded.width, decoded.height, matrix, true)
+            if (rotated !== decoded) decoded.recycle()
+            rotated
+        } catch (e: OutOfMemoryError) {
+            // 旋转要再分配一张同尺寸位图，低内存时可能 OOM。
+            // 降级存未旋转图：方向不对也比崩掉/存图失败强。
+            AppLogger.w("背景图旋转内存不足，降级保存未旋转图")
+            decoded
+        }
+    }
+
+    private fun exifRotationDegrees(bytes: ByteArray): Int {
+        val orientation = runCatching {
+            ExifInterface(ByteArrayInputStream(bytes)).getAttributeInt(
+                ExifInterface.TAG_ORIENTATION,
+                ExifInterface.ORIENTATION_NORMAL
+            )
+        }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
+        return rotationDegreesForOrientation(orientation)
+    }
+
+    /** EXIF Orientation → 需要顺时针旋转的角度；与扫码处一致，只认 90/180/270 三种旋转。 */
+    internal fun rotationDegreesForOrientation(orientation: Int): Int = when (orientation) {
+        ExifInterface.ORIENTATION_ROTATE_90 -> 90
+        ExifInterface.ORIENTATION_ROTATE_180 -> 180
+        ExifInterface.ORIENTATION_ROTATE_270 -> 270
+        else -> 0
     }
 }

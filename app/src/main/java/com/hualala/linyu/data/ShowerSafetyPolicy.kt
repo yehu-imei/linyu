@@ -23,4 +23,7 @@ fun shouldPreserveForRecovery(key: String): Boolean =
     key == "activeOrders" ||
         key.startsWith("lastDevice") ||
         key.startsWith("startedAt_") ||
-        key.startsWith("autoDiscon_")
+        key.startsWith("autoDiscon_") ||
+        // downRate 已发出但未确认的开阀记录：会话过期重登后仍要靠它对账，
+        // 丢了就会回到空闲、诱导重复下单。主动登出（不保留恢复）时照常清掉。
+        key.startsWith("widgetOpenRecovery.")

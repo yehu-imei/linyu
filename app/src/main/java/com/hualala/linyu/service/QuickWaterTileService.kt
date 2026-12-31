@@ -28,6 +28,14 @@ import com.hualala.linyu.widget.WidgetRenderer
  */
 class QuickWaterTileService : TileService() {
 
+    /**
+     * 最近一次渲染给用户看的动作快照。点击时与实时状态比对，
+     * 不一致只同步刷新——防止看到「选择设备 / 请先登录」点下去、
+     * 后台刚变空闲就直接开阀扣费。进程重启后为空，点击先同步再说。
+     */
+    @Volatile
+    private var renderedSnapshot: QuickWaterTilePolicy.RenderedSnapshot? = null
+
     override fun onStartListening() {
         super.onStartListening()
         WidgetBridge.ensureInit(this)
@@ -48,9 +56,9 @@ class QuickWaterTileService : TileService() {
     override fun onClick() {
         super.onClick()
         WidgetBridge.ensureInit(this)
-        val observedActive = qsTile?.let { it.state == Tile.STATE_ACTIVE }
+        val rendered = renderedSnapshot
         val live = QuickWaterTilePolicy.readCurrent()
-        val action = QuickWaterTilePolicy.resolveClick(observedActive, live)
+        val action = QuickWaterTilePolicy.resolveClick(rendered, live)
 
         if (action == QuickWaterTilePolicy.Action.NoOp) {
             syncTile()
@@ -61,8 +69,10 @@ class QuickWaterTileService : TileService() {
         // 关阀与通知栏「结束使用」一致，允许湿手时直接关停本机进行中的订单。
         if (action is QuickWaterTilePolicy.Action.Start && isLocked) {
             unlockAndRun {
+                // 解锁期间状态可能又变了：仍按点击时看到的快照校验，
+                // 对不上就只同步，绝不顺手开阀。
                 val refreshed = QuickWaterTilePolicy.readCurrent()
-                val verified = QuickWaterTilePolicy.resolveClick(observedActive = false, liveModel = refreshed)
+                val verified = QuickWaterTilePolicy.resolveClick(rendered, refreshed)
                 if (verified is QuickWaterTilePolicy.Action.Start) {
                     dispatchAction(verified)
                 } else {
@@ -167,6 +177,8 @@ class QuickWaterTileService : TileService() {
             tile.stateDescription = model.subtitle
         }
         runCatching { tile.updateTile() }
+        // 快照在渲染之后更新：它代表用户接下来看到并可能点击的动作。
+        renderedSnapshot = model.snapshot
     }
 
     companion object {

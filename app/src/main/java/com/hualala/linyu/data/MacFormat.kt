@@ -96,4 +96,70 @@ object MacFormat {
         if (first and 0xC0 != 0) return canon
         return (first or 0xC0).toString(16).uppercase().padStart(2, '0') + canon.substring(2)
     }
+
+    /** 蓝牙连接候选地址的来源标记（仅用于纯技术诊断日志与优先级说明） */
+    enum class BleConnectSource(val tag: String) {
+        SCAN("scan"),
+        SAVED("saved"),
+        LEDGER("ledger"),
+        DERIVED("derived")
+    }
+
+    data class BleConnectCandidate(val mac: String, val source: BleConnectSource)
+
+    /**
+     * 判断两个 MAC 是否指向同一台设备的「公开地址 ↔ 派生随机静态地址」家族：
+     * - 完全相同（忽略冒号/短横线/大小写）→ true
+     * - 仅首字节最高两位差 `00` ↔ `C0`，其余 46 位完全相同 → true
+     * - 其余情况（含 `40` / `80`、尾部不同、非合法 MAC）→ false
+     */
+    fun isSameDeviceMac(a: String, b: String): Boolean {
+        val na = normalize(a) ?: return false
+        val nb = normalize(b) ?: return false
+        if (na == nb) return true
+        if (na.substring(2) != nb.substring(2)) return false
+        val fa = na.substring(0, 2).toInt(16)
+        val fb = nb.substring(0, 2).toInt(16)
+        return (fa and 0x3F) == (fb and 0x3F) &&
+            ((fa and 0xC0 == 0 && fb and 0xC0 == 0xC0) ||
+                (fb and 0xC0 == 0 && fa and 0xC0 == 0xC0))
+    }
+
+    /**
+     * 生成去重且有序的蓝牙连接候选地址列表。
+     *
+     * 优先级：
+     * 1. [preferredMac]（如活跃/已持久化的会话地址，补救关阀/探活场景）
+     * 2. [scannedMac]（当前轮蓝牙扫描实测到的空口广播地址）
+     * 3. [savedMac]（历史成功连上的地址）
+     * 4. `base`（`realMac` 优先，否则台账 `ledgerMac`）
+     * 5. `connectAddressFor(base)`（仅当与 `base` 不同时作为派生地址兜底）
+     *
+     * 所有外部来源都会用 [isSameDeviceMac] 校验与 `base` 属于同一设备，防止串台。
+     */
+    fun connectCandidates(
+        ledgerMac: String,
+        realMac: String? = null,
+        scannedMac: String? = null,
+        savedMac: String? = null,
+        preferredMac: String? = null
+    ): List<BleConnectCandidate> {
+        val baseRaw = realMac?.takeIf { it.isNotBlank() } ?: ledgerMac
+        val base = normalize(baseRaw) ?: return emptyList()
+        val seen = LinkedHashSet<String>()
+        val out = mutableListOf<BleConnectCandidate>()
+
+        fun addIfValid(raw: String?, source: BleConnectSource) {
+            val norm = raw?.let(::normalize) ?: return
+            if (!isSameDeviceMac(norm, base)) return
+            if (seen.add(norm)) out.add(BleConnectCandidate(norm, source))
+        }
+
+        addIfValid(preferredMac, BleConnectSource.SAVED)
+        addIfValid(scannedMac, BleConnectSource.SCAN)
+        addIfValid(savedMac, BleConnectSource.SAVED)
+        addIfValid(base, BleConnectSource.LEDGER)
+        addIfValid(connectAddressFor(base), BleConnectSource.DERIVED)
+        return out
+    }
 }

@@ -66,6 +66,32 @@ class BillHistoryCacheTest {
     }
 
     @Test
+    fun `original consumeDate is kept and rows with no parseable date survive`() {
+        val raw = BillHistoryCache.decode("""[
+            {"consumeBillDTO":{"consumeDate":"garbage","dealDate":"2026-11-10 09:00:00.5",
+                               "createTime":"2026-11-09 09:00:00","consumeMoney":"1.20"}},
+            {"consumeBillDTO":{"consumeDate":"","dealDate":null,
+                               "createTime":"2026-11-08 09:00:00","consumeMoney":"0.50"}},
+            {"consumeBillDTO":{"consumeDate":"garbage","consumeMoney":"9.99"}},
+            {"consumeBillDTO":null},
+            null
+        ]""")
+        val rows = BillHistoryCache.fromProject(raw, drinkingAccount)
+        // All three real rows survive; consumeDate is never overwritten
+        // by a fallback date (it is the server-side lookup key).
+        assertEquals(
+            listOf("garbage", "", "garbage"),
+            rows.map { it.consumeBillDTO.consumeDate }
+        )
+        assertEquals(listOf("1.20", "0.50", "9.99"), rows.map { it.consumeBillDTO.consumeMoney })
+        // Sorting still uses the fallback dates; the dateless row sorts last.
+        val sorted = BillHistoryCache.newestFirst(rows)
+        assertEquals(listOf("1.20", "0.50", "9.99"), sorted.map { it.consumeBillDTO.consumeMoney })
+        assertTrue(BillHistoryCache.effectiveTimeMs(rows[0].consumeBillDTO) > 0L)
+        assertEquals(0L, BillHistoryCache.effectiveTimeMs(rows[2].consumeBillDTO))
+    }
+
+    @Test
     fun `ignore non-consumption rows and preserve the fallback device description`() {
         val raw = BillHistoryCache.decode("""[
             {"rechargeBillDTO":{"consumeDate":"2026-11-10 09:00:00"}},
@@ -76,7 +102,10 @@ class BillHistoryCacheTest {
         assertEquals(listOf("开水-2-3-1"), rows.map { it.consumeBillDTO.description })
         assertEquals("order-1", rows.single().consumeBillDTO.orderId)
         assertEquals("0.125", rows.single().consumeBillDTO.consumeMoney)
-        assertEquals("2026-11-10 09:00:00", rows.single().consumeBillDTO.consumeDate)
+        // consumeDate was absent and stays absent; dealDate is only a
+        // sorting/estimation fallback, never written back over it.
+        assertEquals(null, rows.single().consumeBillDTO.consumeDate)
+        assertTrue(BillHistoryCache.effectiveTimeMs(rows.single().consumeBillDTO) > 0L)
         assertTrue(rows.single().consumeBillDTO.isDrinkingWater)
     }
 }

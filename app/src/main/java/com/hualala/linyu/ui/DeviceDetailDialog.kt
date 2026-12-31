@@ -73,8 +73,8 @@ fun DeviceDetailDialog(
         text = {
             Column {
                 DetailRow("类型", device.typeName)
-                DetailRow("SN 码", device.snCode)
-                DetailRow("MAC 地址", device.macAddress)
+                DetailRow("SN 码", device.snCode.orEmpty())
+                DetailRow("MAC 地址", device.macAddress.orEmpty())
                 DetailRow("预扣金额", MoneyFormat.withSymbol(device.withholdMoney))
                 DetailRow("状态", if (isActive) "使用中" else "空闲")
                 if (isBle) {

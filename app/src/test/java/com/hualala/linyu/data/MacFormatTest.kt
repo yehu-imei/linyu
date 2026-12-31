@@ -1,7 +1,9 @@
 package com.hualala.linyu.data
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
@@ -67,5 +69,96 @@ class MacFormatTest {
         assertEquals("C4:7F:0E:DD:D7:C0", MacFormat.lookupVariants("C4:7F:0E:DD:D7:C0").first())
         // 候选列表里第一项之后的推导值命中不了也无害（服务端会回 data=null）
         assertEquals(2, MacFormat.lookupVariants("C4:7F:0E:DD:D7:C0").size)
+    }
+
+    @Test
+    fun `isSameDeviceMac matches identical and exact 00-C0 pair only`() {
+        assertTrue(MacFormat.isSameDeviceMac("00:15:83:C0:5A:61", "001583c05a61"))
+        assertTrue(MacFormat.isSameDeviceMac("00:15:83:C0:5A:61", "C0-15-83-C0-5A-61"))
+        assertTrue(MacFormat.isSameDeviceMac("C0:15:83:04:D3:00", "00:15:83:04:D3:00"))
+        assertFalse(MacFormat.isSameDeviceMac("00:15:83:C0:5A:61", "00:15:83:C0:5A:62"))
+        assertFalse(MacFormat.isSameDeviceMac("40:15:83:C0:5A:61", "80:15:83:C0:5A:61"))
+        assertFalse(MacFormat.isSameDeviceMac("00:15:83:C0:5A:61", "40:15:83:C0:5A:61"))
+        assertFalse(MacFormat.isSameDeviceMac("00:15:83:C0:5A:61", "KLCXKJ-Water"))
+    }
+
+    @Test
+    fun `connectCandidates leaves C4 broadcast-ledger school with a single candidate`() {
+        val list = MacFormat.connectCandidates(ledgerMac = "C4:7F:0E:DD:D7:C0")
+        assertEquals(
+            listOf(MacFormat.BleConnectCandidate("C47F0EDDD7C0", MacFormat.BleConnectSource.LEDGER)),
+            list
+        )
+    }
+
+    @Test
+    fun `connectCandidates prefers scanned public mac for issue 30 device`() {
+        val list = MacFormat.connectCandidates(
+            ledgerMac = "00:15:83:C0:5A:61",
+            scannedMac = "00:15:83:C0:5A:61"
+        )
+        assertEquals(
+            listOf(
+                MacFormat.BleConnectCandidate("001583C05A61", MacFormat.BleConnectSource.SCAN),
+                MacFormat.BleConnectCandidate("C01583C05A61", MacFormat.BleConnectSource.DERIVED)
+            ),
+            list
+        )
+    }
+
+    @Test
+    fun `connectCandidates tries ledger before derived on cold start`() {
+        val list = MacFormat.connectCandidates(ledgerMac = "00:15:83:C0:5A:61")
+        assertEquals(
+            listOf(
+                MacFormat.BleConnectCandidate("001583C05A61", MacFormat.BleConnectSource.LEDGER),
+                MacFormat.BleConnectCandidate("C01583C05A61", MacFormat.BleConnectSource.DERIVED)
+            ),
+            list
+        )
+    }
+
+    @Test
+    fun `connectCandidates prefers scanned and saved C0 address for nanjing device`() {
+        val fromScan = MacFormat.connectCandidates(
+            ledgerMac = bleAddress.replace("C0", "00"),
+            scannedMac = bleAddress
+        )
+        assertEquals(
+            listOf(
+                MacFormat.BleConnectCandidate("C0158304D300", MacFormat.BleConnectSource.SCAN),
+                MacFormat.BleConnectCandidate("00158304D300", MacFormat.BleConnectSource.LEDGER)
+            ),
+            fromScan
+        )
+
+        val fromSaved = MacFormat.connectCandidates(
+            ledgerMac = ledgerMac,
+            savedMac = bleAddress
+        )
+        assertEquals(
+            listOf(
+                MacFormat.BleConnectCandidate("C0158304D300", MacFormat.BleConnectSource.SAVED),
+                MacFormat.BleConnectCandidate("00158304D300", MacFormat.BleConnectSource.LEDGER)
+            ),
+            fromSaved
+        )
+    }
+
+    @Test
+    fun `connectCandidates ignores mismatched external macs`() {
+        val list = MacFormat.connectCandidates(
+            ledgerMac = "00:15:83:C0:5A:61",
+            scannedMac = "00:15:83:C0:5A:99",
+            savedMac = "C4:7F:0E:DD:D7:C0",
+            preferredMac = "11:22:33:44:55:66"
+        )
+        assertEquals(
+            listOf(
+                MacFormat.BleConnectCandidate("001583C05A61", MacFormat.BleConnectSource.LEDGER),
+                MacFormat.BleConnectCandidate("C01583C05A61", MacFormat.BleConnectSource.DERIVED)
+            ),
+            list
+        )
     }
 }

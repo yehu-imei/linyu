@@ -2,6 +2,7 @@ package com.hualala.linyu.ui
 
 import android.content.Intent
 import android.os.Build
+import android.os.SystemClock
 import android.provider.Settings
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -41,6 +42,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
@@ -454,9 +456,15 @@ private fun SettingsScreen(
                 UserCardContent(type, phone, useCode, viewModel, onShowBackground, onShowLog)
             }
         }
-        OutlinedButton(onClick = onLogout, modifier = Modifier.fillMaxWidth(),
+        Button(
+            onClick = onLogout,
+            modifier = Modifier.fillMaxWidth(),
             shape = RoundedCornerShape(14.dp),
-            colors = ButtonDefaults.outlinedButtonColors(contentColor = AppColors.Danger)) {
+            colors = ButtonDefaults.buttonColors(
+                containerColor = AppColors.Danger,
+                contentColor = Color.White
+            )
+        ) {
             Text("退出登录")
         }
         Spacer(Modifier.height(8.dp))
@@ -923,8 +931,9 @@ private fun BackgroundCard(onOpen: () -> Unit) {
 }
 
 
-/** 默认列出三个版本，其余历史按需展开。 */
+/** 默认列出三个版本，展开后最多展示最近十个版本。 */
 private const val RECENT_RELEASE_COUNT = 3
+private const val MAX_DISPLAYED_RELEASE_COUNT = 10
 
 // ── 应用信息 / 软件更新 ──
 @Composable
@@ -1000,16 +1009,17 @@ private fun UpdateCard() {
                 fontWeight = FontWeight.Medium)
 
             // ③ 更新日志（点击版本号展开）
-            if (releaseNotes.isNotEmpty()) {
+            val visibleReleaseNotes = remember(releaseNotes) { releaseNotes.take(MAX_DISPLAYED_RELEASE_COUNT) }
+            if (visibleReleaseNotes.isNotEmpty()) {
                 Spacer(Modifier.height(14.dp))
                 HorizontalDivider(color = AppColors.Border)
                 Spacer(Modifier.height(10.dp))
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     Text("更新日志", Modifier.weight(1f), fontSize = 14.sp, fontWeight = FontWeight.SemiBold,
                         color = AppColors.TextPrimary)
-                    if (releaseNotes.size > RECENT_RELEASE_COUNT) {
+                    if (visibleReleaseNotes.size > RECENT_RELEASE_COUNT) {
                         Text(
-                            if (showAllReleases) "收起" else "展开全部",
+                            if (showAllReleases) "收起" else "展开",
                             modifier = Modifier.clip(RoundedCornerShape(8.dp))
                                 .clickable(interactionSource = null, indication = null, role = Role.Button) {
                                     showAllReleases = !showAllReleases
@@ -1022,7 +1032,7 @@ private fun UpdateCard() {
                 Spacer(Modifier.height(2.dp))
                 // 默认只列最近几个版本。全部铺开会把卡片拉得很长，
                 // 「检查更新」按钮被顶到屏幕外，想更新的人还得先划过一堆旧日志。
-                val shown = if (showAllReleases) releaseNotes else releaseNotes.take(RECENT_RELEASE_COUNT)
+                val shown = if (showAllReleases) visibleReleaseNotes else visibleReleaseNotes.take(RECENT_RELEASE_COUNT)
                 shown.forEach { r ->
                     ReleaseRow(
                         release = r,
@@ -1089,7 +1099,10 @@ private fun DownloadSection(
                 url = downloadUrl,
                 fileName = asset.name,
                 expectedSize = asset.sizeBytes,
-                releaseTag = release.tagName
+                releaseTag = release.tagName,
+                // 镜像是拼出来的地址，发版窗口期镜像还没同步同名附件时会 404；
+                // 下载失败自动回落 GitHub 原地址，而不是直接报失败让用户手动切源。
+                fallbackUrl = if (useMirror) asset.downloadUrl else null
             )
         }
     }
@@ -1201,8 +1214,9 @@ private fun DownloadSection(
 /**
  * 下载源开关。
  *
- * 默认走国内镜像而不是自动回落——Gitee 的仓库状态不像 GitHub 那么确定，
- * 与其猜哪个能用，不如把选择权给用户，下载失败时切一下就行。
+ * 开关决定首选源：开着先走国内镜像，镜像下载失败（还没同步附件 404 等）
+ * 自动回落 GitHub 原地址；关着只走 GitHub。选择权仍在用户手里，
+ * 回落只是免得发版窗口期对着拼出来的镜像死链直接报失败。
  */
 @Composable
 private fun DownloadSourceRow(useMirror: Boolean, onToggle: (Boolean) -> Unit) {
@@ -1413,11 +1427,23 @@ private fun ChangePhoneDialog(viewModel: MainViewModel?, onDismiss: () -> Unit) 
     var countdownPhone by remember { mutableStateOf<String?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
     val currentPhone = account.telephone
+    // 冷却按点击时刻的 deadline 算（与登录页共用 LoginSmsRequests）：
+    // 以前等响应回来才从 60 递减，网络慢几秒就晚报几秒，delay 误差还会累积漂移。
+    val smsRequests = remember { LoginSmsRequests() }
 
-    LaunchedEffect(countdownPhone) {
-        if (countdownPhone != null) {
-            while (countdown > 0) { delay(1000); countdown-- }
-            countdownPhone = null
+    // 显示值只由 deadline 推导；换了输入号码就显示那个号码自己的冷却状态。
+    LaunchedEffect(countdownPhone, newPhone) {
+        while (true) {
+            val now = SystemClock.elapsedRealtime()
+            val deadline = smsRequests.deadlineMs(newPhone)
+            countdown = smsRequests.status(newPhone, now).secondsLeft
+            if (deadline == null || countdown <= 0) {
+                // 复位触发键，否则同号码再发时 LaunchedEffect 的 key 没变、不会重启 tick
+                countdownPhone = null
+                break
+            }
+            // 睡到下一次秒数变化即可；deadline 不变，睡过头也不会漂移
+            delay(CountdownDeadline.millisUntilNextSecond(deadline, now).coerceAtLeast(1L))
         }
     }
 
@@ -1468,25 +1494,36 @@ private fun ChangePhoneDialog(viewModel: MainViewModel?, onDismiss: () -> Unit) 
                                 return@Button
                             }
                             val destination = newPhone
+                            // 点击即起算冷却；发送失败时 complete(false) 回滚，不白等 60 秒
+                            val request = smsRequests.begin(
+                                destination, 0L, SystemClock.elapsedRealtime()
+                            ) ?: return@Button
                             sending = true; error = null
                             code = ""
                             issuedPhone = null
+                            countdownPhone = destination
+                            countdown = smsRequests.status(
+                                destination, SystemClock.elapsedRealtime()
+                            ).secondsLeft
                             scope.launch {
                                 try {
                                     val result = AuthRepository.sendSmsCode(destination, typeId = 5)
+                                    smsRequests.complete(request, result.isSuccess)
                                     ensureActive()
                                     val updatedSessionError = accountDialogSessionError(account, viewModel)
                                     if (updatedSessionError != null) {
                                         error = updatedSessionError
                                     } else if (result.isSuccess) {
-                                        countdown = 60
-                                        countdownPhone = destination
                                         if (destination == newPhone) issuedPhone = destination
                                     } else if (destination == newPhone) {
                                         error = UserFeedback.smsSendMessage(result.exceptionOrNull()?.message)
                                     }
                                 } finally {
                                     sending = false
+                                    // 失败回滚后立刻刷新，别等 tick 醒来才恢复可点
+                                    countdown = smsRequests.status(
+                                        newPhone, SystemClock.elapsedRealtime()
+                                    ).secondsLeft
                                 }
                             }
                         },
@@ -1583,8 +1620,27 @@ private fun ChangePasswordDialog(viewModel: MainViewModel?, onDismiss: () -> Uni
     var issuedPhone by remember { mutableStateOf<String?>(null) }
     var sending by remember { mutableStateOf(false) }
     var countdown by remember { mutableStateOf(0) }
+    var countdownPhone by remember { mutableStateOf<String?>(null) }
     var submitting by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
+    // 同更换手机号：点击即按 deadline 起算，失败回滚，不做递减计数
+    val smsRequests = remember { LoginSmsRequests() }
+
+    LaunchedEffect(countdownPhone) {
+        if (countdownPhone == null) return@LaunchedEffect
+        while (true) {
+            val now = SystemClock.elapsedRealtime()
+            val deadline = smsRequests.deadlineMs(currentPhone)
+            countdown = smsRequests.status(currentPhone, now).secondsLeft
+            if (deadline == null || countdown <= 0) {
+                // 复位触发键，否则同号码再发时 LaunchedEffect 的 key 没变、不会重启 tick
+                countdownPhone = null
+                break
+            }
+            delay(CountdownDeadline.millisUntilNextSecond(deadline, now).coerceAtLeast(1L))
+        }
+    }
+
     PasswordChangeDialogFrame(
         onDismissRequest = { if (!submitting) onDismiss() },
         title = { Text("修改密码", fontWeight = FontWeight.Bold) },
@@ -1619,26 +1675,35 @@ private fun ChangePasswordDialog(viewModel: MainViewModel?, onDismiss: () -> Uni
                                         error = sessionError
                                         return@Button
                                     }
+                                    val request = smsRequests.begin(
+                                        currentPhone, 0L, SystemClock.elapsedRealtime()
+                                    ) ?: return@Button
                                     sending = true
                                     error = null
                                     code = ""
                                     issuedPhone = null
+                                    countdownPhone = currentPhone
+                                    countdown = smsRequests.status(
+                                        currentPhone, SystemClock.elapsedRealtime()
+                                    ).secondsLeft
                                     scope.launch {
                                         try {
                                             val result = AuthRepository.sendSmsCode(currentPhone, typeId = 2)
+                                            smsRequests.complete(request, result.isSuccess)
                                             ensureActive()
                                             val updatedSessionError = accountDialogSessionError(account, viewModel)
                                             if (updatedSessionError != null) {
                                                 if (smsMode) error = updatedSessionError
                                             } else if (result.isSuccess) {
                                                 issuedPhone = currentPhone
-                                                countdown = 60
-                                                while (countdown > 0) { delay(1000); countdown-- }
                                             } else if (smsMode) {
                                                 error = UserFeedback.smsSendMessage(result.exceptionOrNull()?.message)
                                             }
                                         } finally {
                                             sending = false
+                                            countdown = smsRequests.status(
+                                                currentPhone, SystemClock.elapsedRealtime()
+                                            ).secondsLeft
                                         }
                                     }
                                 },

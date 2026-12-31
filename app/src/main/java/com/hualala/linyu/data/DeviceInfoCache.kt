@@ -25,6 +25,27 @@ object DeviceInfoCache {
     private data class Entry(val at: Long, val owner: String, val info: DeviceInfo)
 
     private val map = LinkedHashMap<String, Entry>()
+    private val broadcastMacBySn = LinkedHashMap<String, String>()
+
+    /**
+     * 记录当前蓝牙扫描实测到的「snCode → 空口广播 MAC」。
+     *
+     * ⚠️ 只能由蓝牙扫描回调链路（如 `MainViewModel.fetchInfo`）显式调用，
+     * 绝不能放在 [load] 内部（很多调用方传入的是台账 MAC 或 snCode）。
+     */
+    @Synchronized
+    fun rememberBroadcastMac(snCode: String, scannedMac: String) {
+        if (snCode.isBlank()) return
+        val norm = MacFormat.normalize(scannedMac) ?: return
+        if (!broadcastMacBySn.containsKey(snCode) && broadcastMacBySn.size >= MAX_ENTRIES) {
+            broadcastMacBySn.keys.firstOrNull()?.let { broadcastMacBySn.remove(it) }
+        }
+        broadcastMacBySn[snCode] = norm
+    }
+
+    @Synchronized
+    fun broadcastMacFor(snCode: String): String? =
+        if (snCode.isBlank()) null else broadcastMacBySn[snCode]
 
     @Synchronized
     private fun cached(mac: String, owner: String): DeviceInfo? {
@@ -89,5 +110,8 @@ object DeviceInfoCache {
 
     /** 清空（退出登录 / 换账号时调用，避免读到上一任账号的设备） */
     @Synchronized
-    fun clear() = map.clear()
+    fun clear() {
+        map.clear()
+        broadcastMacBySn.clear()
+    }
 }

@@ -37,6 +37,16 @@ sealed interface ApkDownloadState {
     data class Failed(val message: String) : ApkDownloadState
 }
 
+/**
+ * 一次更新下载要依次尝试的地址：首选在前，回落在后，去重去空。
+ *
+ * 镜像地址是按 tag + 附件名拼出来的（见 GithubRelease.giteeApkUrl），
+ * 发版窗口期镜像还没同步同名附件时它会 404；这时回落到 GitHub 原地址，
+ * 而不是让用户对着一个明知可用的更新包看「下载失败」。
+ */
+internal fun apkDownloadUrls(primary: String, fallback: String?): List<String> =
+    listOf(primary, fallback).filterNotNull().filter { it.isNotBlank() }.distinct()
+
 /** 调起安装器的结果 */
 sealed interface ApkInstallResult {
     /** 已经拉起系统安装器 */
@@ -63,6 +73,10 @@ sealed interface ApkInstallResult {
  *    用户点了「取消下载」反而会看到「下载失败」，看起来像凭空冒出来的网络错误。
  *
  * 4. **下载完校验字节数**，不完整就报错重下，不给用户一个装不上的坏包。
+ *
+ * 5. **下载中就有大小上限**（[ApkDownloadLimit]）。只在下完才校验的话，
+ *    服务端/镜像若一直吐数据（或 Content-Length 撒谎），`.part` 会把
+ *    缓存分区写满才停。超限立刻中止并删掉 `.part`。
  */
 object ApkUpdater {
 
@@ -100,7 +114,8 @@ object ApkUpdater {
         url: String,
         fileName: String,
         expectedSize: Long = 0L,
-        releaseTag: String? = null
+        releaseTag: String? = null,
+        fallbackUrl: String? = null
     ) {
         if (isDownloading) return
         val app = context.applicationContext
@@ -116,12 +131,35 @@ object ApkUpdater {
                 val expectedSha256 = releaseTag
                     ?.takeIf { it.isNotBlank() }
                     ?.let { fetchExpectedSha256(it, fileName) }
-                val file = download(app, url, fileName, expectedSize, expectedSha256) { done, total ->
+                val onProgress: (Long, Long) -> Unit = { done, total ->
                     if (myAttempt == attempt) {
                         val pct = if (total > 0) ((done * 100) / total).toInt().coerceIn(0, 100) else -1
                         state = ApkDownloadState.Running(done, total, pct)
                     }
                 }
+                // 首选地址失败（镜像还没同步附件时 404、镜像文件损坏校验不过等）
+                // 就换回落地址再下一次；取消不算失败，必须原样抛出。
+                // 两个地址都失败时报最后一个的错误，和原来单地址的行为一致。
+                val urls = apkDownloadUrls(url, fallbackUrl)
+                var downloaded: File? = null
+                var lastError: Exception? = null
+                for ((index, candidate) in urls.withIndex()) {
+                    try {
+                        if (index > 0 && myAttempt == attempt) {
+                            state = ApkDownloadState.Running(0, 0, -1)
+                        }
+                        downloaded = download(app, candidate, fileName, expectedSize, expectedSha256, onProgress)
+                        break
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        lastError = e
+                        if (index < urls.lastIndex) {
+                            AppLogger.w("更新包首选地址下载失败（${e.message}），回落到备用地址")
+                        }
+                    }
+                }
+                val file = downloaded ?: throw (lastError ?: error("更新包下载失败"))
                 if (myAttempt == attempt) state = ApkDownloadState.Done(file)
             } catch (e: CancellationException) {
                 // 用户主动取消：状态由 cancel() 负责，这里不能报失败
@@ -188,6 +226,10 @@ object ApkUpdater {
                 if (!resp.isSuccessful) error("HTTP ${resp.code}")
                 val body = resp.body ?: error("服务器响应为空")
                 declaredLength = body.contentLength()
+                val cap = ApkDownloadLimit.capBytes(expectedSize)
+                if (declaredLength > cap) {
+                    error("更新包大小异常（$declaredLength 字节），已阻止下载")
+                }
 
                 temp.outputStream().use { out ->
                     body.byteStream().use { input ->
@@ -197,6 +239,10 @@ object ApkUpdater {
                             coroutineContext.ensureActive()
                             val n = input.read(buf)
                             if (n < 0) break
+                            // 写盘前先查累计：超限抛错，外层 catch 会删掉 .part
+                            if (done + n > cap) {
+                                error("更新包大小异常（已下载 ${done + n} 字节），已阻止下载")
+                            }
                             out.write(buf, 0, n)
                             done += n
                             onProgress(done, declaredLength)
@@ -425,4 +471,27 @@ object ApkUpdater {
 
     /** 当前 App 版本，形如 "v2.2.0" */
     val currentVersion: String get() = "v${BuildConfig.VERSION_NAME}"
+}
+
+/**
+ * APK 下载的字节数上限。
+ *
+ * - 有 [expectedSize]（GitHub Release 附件大小）时，上限是它加上容差：
+ *   镜像（Gitee）上的同名附件偶尔与 GitHub 记录差一点点，直接按
+ *   expectedSize 卡死会把正常镜像下载误杀；容差取 5% 与 1MiB 的较大者。
+ *   真正的完整性仍由下完后的精确字节数 + SHA-256 校验把关。
+ * - 没有 expectedSize 时用硬上限兜底。当前安装包约 40MB，
+ *   256MiB 给未来体积增长留足余量，又不至于把磁盘写满。
+ */
+internal object ApkDownloadLimit {
+    const val HARD_MAX_BYTES: Long = 256L * 1024 * 1024
+    private const val MIN_TOLERANCE_BYTES: Long = 1024L * 1024
+
+    fun capBytes(expectedSize: Long): Long {
+        if (expectedSize <= 0) return HARD_MAX_BYTES
+        val tolerance = maxOf(MIN_TOLERANCE_BYTES, expectedSize / 20)
+        // expectedSize 本身异常大时也不能突破硬上限；加法防溢出
+        return minOf(HARD_MAX_BYTES, expectedSize + tolerance)
+            .coerceAtLeast(minOf(expectedSize, HARD_MAX_BYTES))
+    }
 }

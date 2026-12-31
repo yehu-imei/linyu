@@ -187,13 +187,13 @@ class MainViewModel : ViewModel() {
     fun confirmBleRetry() {
         val device = bleRetryDevice ?: return
         bleRetryDevice = null
-        PrefsHelper.markBleDevice(device.snCode)
+        PrefsHelper.markBleDevice(device.snCode.orEmpty())
         isStartingShower = true
         sessionScope().launch {
             try {
                 showerError = null
                 showerSnCode = device.snCode
-                startBleShower(device, phone, device.snCode)
+                startBleShower(device, phone, device.snCode.orEmpty())
             } catch (e: CancellationException) {
                 throw e
             } catch (t: Throwable) {
@@ -513,6 +513,7 @@ class MainViewModel : ViewModel() {
     override fun onCleared() {
         super.onCleared()
         BleArbiter.appAlive = false
+        BleArbiter.clearAppConnection()
         stopTimer()
         sessionJob.cancel()
         mqttManager?.disconnect(); scanner?.stopScan()
@@ -579,14 +580,14 @@ class MainViewModel : ViewModel() {
                 if (resp.success && resp.data != null) {
                     val info = resp.data
                     // 保存为上次使用设备
-                    PrefsHelper.lastDeviceSnCode = info.snCode
-                    PrefsHelper.lastDeviceMac = info.macAddress
+                    PrefsHelper.lastDeviceSnCode = info.snCode.orEmpty()
+                    PrefsHelper.lastDeviceMac = info.macAddress.orEmpty()
                     PrefsHelper.lastDeviceName = info.displayName
-                    PrefsHelper.lastDeviceRawName = info.deviceName   // 寝室筛选用，见 PrefsHelper
+                    PrefsHelper.lastDeviceRawName = info.deviceName.orEmpty()   // 寝室筛选用，见 PrefsHelper
                     PrefsHelper.lastDeviceEmoji = info.typeEmoji
                     // 弹出设备详情
                     selectedDevice = info; showDeviceDetail = true
-                    refreshDeviceStatus(info.snCode)
+                    refreshDeviceStatus(info.snCode.orEmpty())
                     // 停止扫描（避免设备详情弹出后列表还在跳）
                     scanner?.stopScan(); isScanning = false
                 } else {
@@ -628,7 +629,7 @@ class MainViewModel : ViewModel() {
         val cached = nearbyDevices.find { it.mac == mac }?.deviceInfo
         if (cached != null) {
             selectedDevice = cached; showDeviceDetail = true
-            deviceDetailJob = sessionScope().launch { refreshDeviceStatus(cached.snCode) }
+            deviceDetailJob = sessionScope().launch { refreshDeviceStatus(cached.snCode.orEmpty()) }
             return
         }
         deviceDetailJob = sessionScope().launch {
@@ -636,7 +637,7 @@ class MainViewModel : ViewModel() {
                 val resp = DeviceInfoCache.load(mac)
                 if (resp.success && resp.data != null) {
                     selectedDevice = resp.data; showDeviceDetail = true
-                    refreshDeviceStatus(resp.data.snCode)
+                    refreshDeviceStatus(resp.data.snCode.orEmpty())
                 } else {
                     checkKick(resp.displayMessage)
                     toastMessage = when {
@@ -682,7 +683,7 @@ class MainViewModel : ViewModel() {
                         if (info != null) {
                             val saved = activeOrders.firstOrNull { it.snCode == snCode }
                             if (saved == null || saved.orderNo.isBlank()) {
-                                ShowerController.ensureActiveOrder(snCode, orderNo, info)
+                                ShowerController.ensureActiveOrder(snCode, orderNo, info, context = context, owner = session.owner)
                                 syncActiveOrdersFromPrefs()
                             }
                         }
@@ -793,7 +794,7 @@ class MainViewModel : ViewModel() {
     internal fun lastDeviceFavorite(): FavoriteDevice? {
         val mac = MacFormat.normalize(lastDeviceMac) ?: return null
         return homeDeviceLayout.favorites.singleOrNull {
-            it.device.snCode == lastDeviceSnCode && MacFormat.normalize(it.device.macAddress) == mac
+            it.device.snCode == lastDeviceSnCode && MacFormat.normalize(it.device.macAddress.orEmpty()) == mac
         }
     }
 
@@ -831,7 +832,7 @@ class MainViewModel : ViewModel() {
         deviceDetailJob?.cancel()
         deviceDetailJob = sessionScope().launch {
             try {
-                val resp = DeviceInfoCache.load(favorite.device.macAddress, force = favorite.projectId == null)
+                val resp = DeviceInfoCache.load(favorite.device.macAddress.orEmpty(), force = favorite.projectId == null)
                 ProjectAuthRepository.requireCurrent(session)
                 val info = resp.data?.takeIf { resp.success }
                 if (!resp.success || info == null) {
@@ -857,7 +858,7 @@ class MainViewModel : ViewModel() {
                 if (!showDeviceDetail && !isStartingShower && !isShowering) {
                     selectedDevice = info
                     showDeviceDetail = true
-                    refreshDeviceStatus(info.snCode)
+                    refreshDeviceStatus(info.snCode.orEmpty())
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -962,7 +963,7 @@ class MainViewModel : ViewModel() {
                         // 弹框问用户要不要改用手机蓝牙——这是唯一可靠的判别方式：
                         // 服务端不给字段、参考项目也不判断，只有用户站在设备旁才知道。
                         if (restoreTarget == null && outcome.errorCode == ERROR_DEVICE_OFFLINE &&
-                            device.macAddress.isNotBlank()
+                            !device.macAddress.isNullOrBlank()
                         ) {
                             bleRetryDevice = device
                         }
@@ -1021,12 +1022,12 @@ class MainViewModel : ViewModel() {
         }
 
         // 蓝牙通道互斥：小组件服务可能正在操作同一台设备，两边同时 connectGatt 会互抢连接
-        if (!BleArbiter.begin(snCode, "app")) {
+        val arbiterToken = BleArbiter.begin(snCode, "app") ?: run {
             showerError = ShowerError("该设备正在处理其他蓝牙操作，请稍候再试", ShowerErrorKind.BAD_DEVICE)
             return
         }
 
-        val ble = bleController ?: BleController(ctx).also { bleController = it }
+        val ble = bleController ?: BleController(ctx) { BleArbiter.clearAppConnection() }.also { bleController = it }
 
         bleProgress = "正在连接设备…"
         val result = try {
@@ -1046,7 +1047,7 @@ class MainViewModel : ViewModel() {
             null
         } finally {
             // 临界区（连设备 + 开阀）结束即释放，后面的状态处理不需要独占
-            BleArbiter.end(snCode)
+            BleArbiter.end(arbiterToken)
         }
         bleProgress = null
 
@@ -1055,6 +1056,7 @@ class MainViewModel : ViewModel() {
                 bleOccupiedSn.remove(snCode)
                 ownerBySn[snCode] = true
                 bleSession = result.session
+                if (ble.isReady) BleArbiter.markAppConnectionReady(snCode)
                 // 会话落盘：小组件服务是另一个入口，关阀时要读它（App 退出也能关阀）
                 PrefsHelper.bleSessionJson = gson.toJson(result.session)
                 // ✅ 开阀成功 ⇒ 这台**确实**是蓝牙表，记下来，以后直接走蓝牙
@@ -1070,6 +1072,7 @@ class MainViewModel : ViewModel() {
                 // 恢复用水：设备本来就在出水，不再写费率包、不再重新开阀。
                 // 沿用当前 BLE 连接（session）进入使用页，让用户能继续计时、也能关阀。
                 bleSession = result.session
+                if (ble.isReady) BleArbiter.markAppConnectionReady(snCode)
                 PrefsHelper.bleSessionJson = gson.toJson(result.session)
                 AppLogger.i("蓝牙恢复用水，进入使用页")
                 enterShowerState(null, snCode, device, 0)
@@ -1131,6 +1134,7 @@ class MainViewModel : ViewModel() {
 
             is BleShowerController.OpenOutcome.Unconfirmed -> {
                 showerError = ShowerError(result.message, ShowerErrorKind.UNKNOWN_RESULT)
+                if (ble.isReady) BleArbiter.markAppConnectionReady(snCode)
                 // ⚠️ **故意不断开**：费率包可能已经写进设备、水正在流，
                 // 断开等于把唯一的关阀通道也扔掉了。留在使用页让用户能停。
             }
@@ -1149,6 +1153,7 @@ class MainViewModel : ViewModel() {
      * 所以「开阀未确认」那种情况必须保留连接。
      */
     private fun releaseBle() {
+        BleArbiter.clearAppConnection(bleSession?.snCode)
         bleController?.disconnect()
         bleController = null
         bleSession = null
@@ -1185,12 +1190,12 @@ class MainViewModel : ViewModel() {
             CachedBill(
                 emoji = b.consumeBillDTO.deviceEmoji,
                 name = b.consumeBillDTO.displayDesc,
-                timeText = b.consumeBillDTO.consumeDate.take(16),
-                moneyText = "-¥ " + b.consumeBillDTO.consumeMoney,
+                timeText = b.consumeBillDTO.consumeDate.orEmpty().take(16),
+                moneyText = "-¥ " + b.consumeBillDTO.consumeMoney.orEmpty(),
                 // 原始值一并存下来：小组件的余额估算要拿它们做减法，
                 // 靠上面那两个格式化字符串反解是解不出来的
                 rawTimeMs = BalanceEstimator.billTimeMs(b.consumeBillDTO.consumeDate).takeIf { useForBalance },
-                rawMoney = b.consumeBillDTO.consumeMoney.toDoubleOrNull().takeIf { useForBalance }
+                rawMoney = b.consumeBillDTO.consumeMoney?.toDoubleOrNull().takeIf { useForBalance }
             )
         }
         PrefsHelper.widgetBillJson = gson.toJson(list)
@@ -1294,10 +1299,10 @@ class MainViewModel : ViewModel() {
         }
         showerPageTarget = ShowerOrderTarget.capture(snCode)
 
-        lastDeviceName = device.displayName; lastDeviceMac = device.macAddress; lastDeviceSnCode = snCode; lastDeviceEmoji = device.typeEmoji
-        PrefsHelper.lastDeviceName = device.displayName; PrefsHelper.lastDeviceMac = device.macAddress
+        lastDeviceName = device.displayName; lastDeviceMac = device.macAddress.orEmpty(); lastDeviceSnCode = snCode; lastDeviceEmoji = device.typeEmoji
+        PrefsHelper.lastDeviceName = device.displayName; PrefsHelper.lastDeviceMac = device.macAddress.orEmpty()
         PrefsHelper.lastDeviceSnCode = snCode; PrefsHelper.lastDeviceEmoji = device.typeEmoji
-        PrefsHelper.lastDeviceRawName = device.deviceName   // 寝室筛选用，见 PrefsHelper
+        PrefsHelper.lastDeviceRawName = device.deviceName.orEmpty()   // 寝室筛选用，见 PrefsHelper
         refreshWidgets()
 
         // 交给前台服务持续监控：超时自动关停、被外部关闭，都要能立刻发现。
@@ -1576,7 +1581,7 @@ class MainViewModel : ViewModel() {
         }
         val affectsPage = isShowering && showerSnCode == snCode
         if (affectsPage && isStopping) return
-        if (!BleArbiter.begin(snCode, "app")) {
+        val arbiterToken = BleArbiter.begin(snCode, "app") ?: run {
             toastMessage = "该设备正在处理其他蓝牙操作，请稍候再试"
             endStopAttempt()
             return
@@ -1595,11 +1600,17 @@ class MainViewModel : ViewModel() {
                     val stored = runCatching {
                         gson.fromJson(PrefsHelper.bleSessionJson, BleShowerController.Session::class.java)
                     }.getOrNull()?.takeIf { it.matchesBleOrder(target, order.orderNo) }
-                    val address = activeSession?.mac ?: stored?.mac
-                        ?: MacFormat.connectAddressFor(order.deviceMac)
                     if (affectsPage) bleProgress = "正在重新连接设备…"
-                    val state = if (ble.connect(address) is BleConnectResult.Ready) ble.query() else null
-                    if (state == null) {
+                    val conn = BleShowerController.connectDevice(
+                        ble = ble,
+                        snCode = snCode,
+                        ledgerMac = order.deviceMac,
+                        preferredMac = activeSession?.mac ?: stored?.mac,
+                        diagTag = "蓝牙补救关阀"
+                    )
+                    val address = (conn as? BleShowerController.CandidateConnectResult.Ready)?.mac
+                    val state = if (address != null) ble.query() else null
+                    if (address == null || state == null) {
                         toastMessage = "蓝牙连接失败，请靠近设备后重试"
                         return@launch
                     }
@@ -1628,9 +1639,22 @@ class MainViewModel : ViewModel() {
                         if (bleController === ble && bleSession === session) releaseBle()
                     }
                     is BleShowerController.SettleOutcome.PartialSettlement -> {
-                        finishShower(snCode, null, target)
-                        if (affectsPage) toastMessage = "已关闭，金额请稍后查看账单"
-                        if (bleController === ble && bleSession === session) releaseBle()
+                        // 阀已关、上传未确认：**不清活跃订单、不清 session**，
+                        // 监控探活凭落盘 session 重试 upload（state=3/6 分支）。
+                        // 以前这里 finishShower + releaseBle 把凭据全清了，
+                        // 注释说「监控补结算」但监控根本无从补起。
+                        // 只断开 App 手里的连接并注销 ready 登记，
+                        // 否则探活会被「App 正握着连接」闸门挡住。
+                        if (bleController === ble) {
+                            ble.disconnect()
+                            bleController = null
+                            BleArbiter.clearAppConnection(snCode)
+                        }
+                        if (bleSession == null) bleSession = session
+                        PrefsHelper.bleSessionJson = gson.toJson(session)
+                        ShowerWatchService.start(context, snCode)
+                        toastMessage = "已关闭，结算待完成，稍后自动重试"
+                        AppLogger.w("蓝牙关阀已完成、结算待补，保留订单与会话等监控重试 $snCode")
                     }
                     is BleShowerController.SettleOutcome.CloseFailed -> {
                         toastMessage = "关闭结果未确认，设备可能仍在出水"
@@ -1644,7 +1668,7 @@ class MainViewModel : ViewModel() {
                 toastMessage = "停止失败，请重试"
             } finally {
                 if (liveConnection == null) ble.disconnect()
-                BleArbiter.end(snCode)
+                BleArbiter.end(arbiterToken)
                 if (affectsPage) {
                     bleProgress = null
                     if (showerPageTarget?.sameOrderAs(target) == true) isStopping = false
@@ -1763,6 +1787,8 @@ class MainViewModel : ViewModel() {
         campusBalance = null
         walletBalance = null
         phone = ""
+        // 学校名同理：Prefs 那份由 clear() 删，内存副本不清会串到下一个账号
+        schoolName = ""
         useCodeLoaded = false
         useCodeLoadSeq++
         changingUseCodeStatus = false
@@ -1919,6 +1945,7 @@ class MainViewModel : ViewModel() {
         stopTimer()
         resetBillHistory()
         resetSessionFreshness()
+        schoolName = ""
         PrefsHelper.clear(preserveActiveRecovery = true)
         appContext?.let(ShowerWatchService::stop)
         // 和 logout() 同理：账号已经失效，上一任的未支付账单和代扣锁都不能留
@@ -1976,6 +2003,7 @@ class MainViewModel : ViewModel() {
         kickedOut = false
         // 换账号了，手机号跟着换（新会话的认证参数已经写进 Prefs，这里同步到界面状态）
         phone = PrefsHelper.telephone
+        schoolName = PrefsHelper.schoolName
         useCodeData = null
         useCodeLoaded = false
         useCodeQuota = PrefsHelper.useCodeQuota()
@@ -2598,8 +2626,9 @@ class MainViewModel : ViewModel() {
                 if (NetworkModule.session() != session) return@launch
                 if (resp.success) {
                     val n = resp.data?.projectName
-                    if (!n.isNullOrBlank() && n != PrefsHelper.schoolName) {
-                        PrefsHelper.schoolName = n
+                    if (!n.isNullOrBlank()) {
+                        if (n != PrefsHelper.schoolName) PrefsHelper.schoolName = n
+                        // 登出时内存副本被清过，即使 Prefs 里已有同名也要同步回来
                         schoolName = n
                     }
                     if (ensureFreshnessOwner(session.owner)) schoolNameLoadedInSession = true
@@ -2698,8 +2727,9 @@ class MainViewModel : ViewModel() {
                 val resp = DeviceInfoCache.load(mac)
                 if (resp.success && resp.data != null) {
                     val info = resp.data; val i = nearbyDevices.indexOfFirst { it.mac == mac }
+                    info.snCode?.takeIf { it.isNotBlank() }?.let { DeviceInfoCache.rememberBroadcastMac(it, mac) }
                     if (i >= 0) nearbyDevices[i] = nearbyDevices[i].copy(deviceInfo = info)
-                    refreshDeviceStatus(info.snCode, info)
+                    refreshDeviceStatus(info.snCode.orEmpty(), info)
                 } else checkKick(resp.displayMessage)
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) { checkKickEx(e) }

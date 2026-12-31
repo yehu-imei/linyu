@@ -31,6 +31,19 @@ object MoneyFormat {
         return if (amount < 0) "¥ ${format(-amount)}" else "-¥ ${format(amount)}"
     }
 
+    /**
+     * 可代扣金额：有限且大于 0 才算数，否则一律当「金额无法确认」。
+     *
+     * ⚠️ `"NaN".toDoubleOrNull()` 返回的是 NaN 而不是 null，`"Infinity"` 同理——
+     * 只判 null 会把 ¥NaN 显示到代扣确认弹窗上且确认按钮可点。
+     * 0 元和负数也不是一笔可代扣的账单，同样挡下。
+     */
+    fun deductibleAmount(value: Double?): Double? =
+        value?.takeIf { it.isFinite() && it > 0 }
+
+    fun deductibleAmount(value: String?): Double? =
+        deductibleAmount(value?.toDoubleOrNull())
+
     /** 带 ¥ 前缀：`0.025` → `"¥0.025"` */
     fun withSymbol(value: Double): String = "¥${format(value)}"
 

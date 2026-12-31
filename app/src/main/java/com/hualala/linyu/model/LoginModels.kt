@@ -13,23 +13,28 @@ data class BaseResponse<T>(
         get() = errorMessage ?: msg
 }
 
+/**
+ * ⚠️ 字段一律可空：服务端没下发的字段 Gson 会塞 null（数字字段塞 0），
+ * 声明成非空只是把 NPE 推迟到取用时。登录态落盘前由 AuthRepository
+ * 校验完整性，缺字段按登录失败处理，不存 "null"/"0"。
+ */
 data class LoginData(
-    val userId: Long,
-    val loginCode: String,
-    val userAccount: UserAccount
+    val userId: Long? = null,
+    val loginCode: String? = null,
+    val userAccount: UserAccount? = null
 )
 
 data class UserAccount(
-    val accountId: Long,
-    val name: String,
-    val projectId: Long,
-    val accountRealMoney: Double
+    val accountId: Long? = null,
+    val name: String? = null,
+    val projectId: Long? = null,
+    val accountRealMoney: Double? = null
 )
 
 data class WalletData(
-    val accountRealMoney: Double,
-    val accountGivenMoney: Double,
-    val money: String
+    val accountRealMoney: Double? = null,
+    val accountGivenMoney: Double? = null,
+    val money: String? = null
 )
 
 /**
@@ -90,10 +95,10 @@ data class BillItem(
 
 data class BillDTO(
     /** 账单**序号**（7 位，如 `9564403`）。⚠️ 和 `orderNo` 不是一回事，别拿来互相比 */
-    val orderId: String,
-    val consumeDate: String,
-    val consumeMoney: String,
-    val description: String,
+    val orderId: String? = null,
+    val consumeDate: String? = null,
+    val consumeMoney: String? = null,
+    val description: String? = null,
     /**
      * 下单时返回的 `orderNo`（20 位，如 `13200000000000000002`）——**这才是关阀用的那个**。
      *
@@ -107,16 +112,18 @@ data class BillDTO(
     val createTime: String? = null,
     val thirdTradeMoney: String? = null
 ) {
-    /** 设备名：龙川北苑 3号楼南 320房 */
+    /** 设备名：龙川北苑 3号楼南 320房。description 缺失时为空，不编造设备名。 */
     val displayDesc: String get() {
-        val name = description.substringAfter(":")
-        return if (name.isNotEmpty()) DeviceInfo.formatDeviceName(name) else description
+        val desc = description.orEmpty()
+        val name = desc.substringAfter(":")
+        return if (name.isNotEmpty()) DeviceInfo.formatDeviceName(name) else desc
     }
 
     /** 是否饮水机账单 */
     val isDrinkingWater: Boolean get() {
-        val name = description.substringAfter(':')
-        return listOf(description, deviceTypeName.orEmpty(), deviceDescription.orEmpty()).any {
+        val desc = description.orEmpty()
+        val name = desc.substringAfter(':')
+        return listOf(desc, deviceTypeName.orEmpty(), deviceDescription.orEmpty()).any {
             it.contains("饮水") || it.contains("直饮") || it.contains("冷水") || it.contains("开水机") ||
                 it.contains("开水器")
         } || listOf("开水", "温水").any { name.startsWith(it) || deviceTypeName == it }
@@ -124,10 +131,11 @@ data class BillDTO(
 
     /** 设备类型标签：饮水机 / 洗手台热水器 / 卫生间热水器 */
     val deviceTypeLabel: String get() {
-        val name = description.substringAfter(":")
+        val desc = description.orEmpty()
+        val name = desc.substringAfter(":")
         return when {
             isDrinkingWater -> "饮水机"
-            name.startsWith("洗手台") || description.contains("洗手台", ignoreCase = true) -> "洗手台热水器"
+            name.startsWith("洗手台") || desc.contains("洗手台", ignoreCase = true) -> "洗手台热水器"
             else -> "卫生间热水器"
         }
     }
@@ -135,7 +143,7 @@ data class BillDTO(
     /** 设备类型 emoji：饮水机 🚰 / 洗手台 🪥 / 热水器 🚿 */
     val deviceEmoji: String get() = when {
         isDrinkingWater -> "🚰"
-        description.contains("洗手台", ignoreCase = true) -> "🪥"
+        description.orEmpty().contains("洗手台", ignoreCase = true) -> "🪥"
         else -> "🚿"
     }
 }
